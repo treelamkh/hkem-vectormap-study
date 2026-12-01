@@ -172,6 +172,11 @@ let leafletSvgRenderer = null
 // 儲存透明 Leaflet 互動 Layer 實例
 let nsrInteractiveLayer = null
 
+// MapLibre 原生浮動屬性卡片狀態
+let mlPopupCardEl = null
+let mlPopupLngLat = null
+let mlPopupMoveHandler = null
+
 // 儲存按 Zoom Level 分類的動態圖層清單
 const dynamicLayersByZoom = ref({})
 
@@ -186,7 +191,26 @@ const toHexColor = (val, fallback = '#3388ff') => {
   return `#${toHex(match[1])}${toHex(match[2])}${toHex(match[3])}`
 }
 
-// 自動印出 Leaflet 點圖層診斷資訊（無需手動喺 Console 逐句打）
+// 確保 MapLibre canvas 及其父容器可接收原生滑鼠／觸控事件
+const enableMaplibreCanvasPointerEvents = (mlMap, reason = '') => {
+  if (!mlMap || typeof mlMap.getCanvas !== 'function') return
+  try {
+    const canvas = mlMap.getCanvas()
+    if (!canvas) return
+    canvas.style.pointerEvents = 'auto'
+    if (canvas.parentElement) {
+      canvas.parentElement.style.pointerEvents = 'auto'
+    }
+    console.log(`🖱️ [MapLibre Canvas | ${reason}] pointer-events 已設為 auto`, {
+      canvasPointerEvents: window.getComputedStyle(canvas).pointerEvents,
+      parentPointerEvents: canvas.parentElement ? window.getComputedStyle(canvas.parentElement).pointerEvents : null
+    })
+  } catch (err) {
+    console.warn('⚠️ [MapLibre Canvas] 設定 pointer-events 失敗:', err)
+  }
+}
+
+// 自動印出 Leaflet 點圖層診斷資訊
 const logLeafletPointDiagnostics = (reason = '') => {
   try {
     const hasMap = !!mapInstance
@@ -215,6 +239,26 @@ const logLeafletPointDiagnostics = (reason = '') => {
     })
   } catch (err) {
     console.warn('⚠️ [Leaflet Point Diag] 診斷 log 執行失敗:', err)
+  }
+}
+
+// 自動印出 MapLibre 點圖層診斷資訊
+const logMaplibrePointDiagnostics = (reason = '', layerId = 'custom-3dpn-maplibre-layer') => {
+  try {
+    const hasMl = !!realMlMap
+    const hasLayer = !!(realMlMap && realMlMap.getLayer(layerId))
+    const vis = hasLayer ? realMlMap.getLayoutProperty(layerId, 'visibility') : null
+    const canvas = realMlMap?.getCanvas?.()
+    console.log(`🧪 [MapLibre Point Diag | ${reason}]`, {
+      visibleCheckbox: maplibreGeoJsonVisible.value,
+      hasMl,
+      hasLayer,
+      visibility: vis,
+      clickBound: !!realMlMap?._3dpnClickBound,
+      canvasPointerEvents: canvas ? window.getComputedStyle(canvas).pointerEvents : null
+    })
+  } catch (err) {
+    console.warn('⚠️ [MapLibre Point Diag] 診斷 log 執行失敗:', err)
   }
 }
 
@@ -322,14 +366,147 @@ const toggleLeafletGeoJson = () => {
   setTimeout(() => logLeafletPointDiagnostics('after-toggle'), 150)
 }
 
+// 移除 MapLibre 原生浮動卡片
+const removeMaplibreCard = () => {
+  if (mlPopupCardEl && mlPopupCardEl.parentElement) {
+    mlPopupCardEl.parentElement.removeChild(mlPopupCardEl)
+  }
+  mlPopupCardEl = null
+  mlPopupLngLat = null
+}
+
+// 依 MapLibre 經緯度投影更新浮動卡片位置
+const updateMaplibreCardPosition = (mlMap) => {
+  if (!mlMap || !mlPopupCardEl || !mlPopupLngLat || typeof mlMap.project !== 'function') return
+  try {
+    const pt = mlMap.project(mlPopupLngLat)
+    const canvas = mlMap.getCanvas?.()
+    const maxW = canvas ? canvas.clientWidth : window.innerWidth
+    const maxH = canvas ? canvas.clientHeight : window.innerHeight
+
+    const cardWidth = mlPopupCardEl.offsetWidth || 280
+    const cardHeight = mlPopupCardEl.offsetHeight || 180
+
+    let left = Math.round(pt.x - cardWidth / 2)
+    let top = Math.round(pt.y - cardHeight - 16)
+
+    // 避免超出容器頂部或左右邊界
+    if (top < 12) {
+      top = Math.round(pt.y + 16)
+    }
+    left = Math.max(12, Math.min(left, Math.max(12, maxW - cardWidth - 12)))
+    top = Math.max(12, Math.min(top, Math.max(12, maxH - cardHeight - 12)))
+
+    mlPopupCardEl.style.left = `${left}px`
+    mlPopupCardEl.style.top = `${top}px`
+  } catch (err) {
+    console.warn('⚠️ [MapLibre Card] 更新位置失敗:', err)
+  }
+}
+
+// 在 MapLibre 容器內顯示原生浮動屬性卡片
+const showMaplibreNativeCard = (mlMap, lngLat, props) => {
+  if (!mlMap || typeof mlMap.getCanvas !== 'function') return
+  const canvas = mlMap.getCanvas()
+  const host = canvas?.parentElement || mapContainer.value
+  if (!host) return
+
+  removeMaplibreCard()
+  mlPopupLngLat = lngLat
+
+  const card = document.createElement('div')
+  card.className = 'maplibre-native-point-card'
+  card.style.cssText = `
+    position: absolute;
+    z-index: 2200;
+    background: #ffffff;
+    border: 1px solid #d0d7de;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    pointer-events: auto;
+    max-width: 310px;
+  `
+
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.textContent = '✕'
+  closeBtn.title = '關閉'
+  closeBtn.style.cssText = `
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    border: none;
+    background: transparent;
+    color: #57606f;
+    font-size: 14px;
+    font-weight: bold;
+    cursor: pointer;
+    line-height: 1;
+    padding: 2px 4px;
+  `
+  closeBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation()
+    removeMaplibreCard()
+    console.log('❎ [MapLibre Card] 已手動關閉屬性卡片')
+  })
+
+  const body = document.createElement('div')
+  body.style.paddingRight = '18px'
+  body.innerHTML = buildPointPopupHtml(props, 'MapLibre')
+
+  card.appendChild(closeBtn)
+  card.appendChild(body)
+  host.appendChild(card)
+  mlPopupCardEl = card
+
+  updateMaplibreCardPosition(mlMap)
+
+  if (!mlPopupMoveHandler) {
+    mlPopupMoveHandler = () => {
+      if (realMlMap) {
+        updateMaplibreCardPosition(realMlMap)
+      }
+    }
+    mlMap.on('move', mlPopupMoveHandler)
+    mlMap.on('zoom', mlPopupMoveHandler)
+  }
+
+  const rect = card.getBoundingClientRect()
+  console.log('🪟 [MapLibre Card] 已建立並顯示於畫面:', {
+    lngLat,
+    left: Math.round(rect.left),
+    top: Math.round(rect.top),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+    zIndex: window.getComputedStyle(card).zIndex
+  })
+}
+
 // 2. 控制 MapLibre GeoJSON Layer 顯隱
 const toggleMaplibreGeoJson = () => {
-  if (!realMlMap) return
+  if (!realMlMap) {
+    console.warn('⚠️ [MapLibre Point] realMlMap 尚未就緒')
+    return
+  }
   const layerId = 'custom-3dpn-maplibre-layer'
+  enableMaplibreCanvasPointerEvents(realMlMap, 'toggle-maplibre-layer')
+
+  if (!maplibreGeoJsonVisible.value) {
+    removeMaplibreCard()
+  }
+
   if (realMlMap.getLayer(layerId)) {
     const visibility = maplibreGeoJsonVisible.value ? 'visible' : 'none'
     realMlMap.setLayoutProperty(layerId, 'visibility', visibility)
+    try {
+      realMlMap.moveLayer(layerId)
+    } catch (e) {}
+    console.log(`✅ [MapLibre Point] 已設定 ${layerId} visibility = ${visibility}`)
+  } else {
+    console.warn(`⚠️ [MapLibre Point] 找不到圖層 ${layerId}`)
   }
+
+  logMaplibrePointDiagnostics('after-toggle', layerId)
 }
 
 // 3. 即時調整 Map Label 字體大小
@@ -350,7 +527,7 @@ const updateLabelTextSize = () => {
 }
 
 // 產生點圖層 Popup HTML，優先顯示常用屬性，其餘欄位亦完整列出
-const buildPointPopupHtml = (props = {}) => {
+const buildPointPopupHtml = (props = {}, sourceTag = '') => {
   const priorityKeys = [
     'OBJECTID',
     'PedestrianRouteID',
@@ -389,17 +566,100 @@ const buildPointPopupHtml = (props = {}) => {
     .join('')
 
   const title = props.AliasNameTC || props.AliasNameEN || props.OBJECTID || '點圖層屬性'
+  const badge = sourceTag ? ` <span style="font-size:11px;font-weight:600;color:#636e72;">[${sourceTag}]</span>` : ''
 
   return `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 12px; line-height: 1.45; max-width: 300px; max-height: 240px; overflow-y: auto; padding: 2px;">
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 12px; line-height: 1.45; max-width: 290px; max-height: 230px; overflow-y: auto; padding: 8px 10px;">
       <div style="font-weight: 700; font-size: 13px; color: #0984e3; margin-bottom: 6px; padding-bottom: 4px; border-bottom: 1px solid #e1e4e8;">
-        📍 ${title}
+        📍 ${title}${badge}
       </div>
       <table style="border-collapse: collapse; width: 100%;">
         ${rowsHtml}
       </table>
     </div>
   `
+}
+
+// 綁定 MapLibre 點圖層原生 mouseenter / mouseleave / click 事件
+const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
+  if (!map || !mlMap || !layerId) return
+  enableMaplibreCanvasPointerEvents(mlMap, 'bind-click')
+
+  if (mlMap._3dpnClickBound) {
+    console.log('ℹ️ [MapLibre Point] click 事件已綁定，略過重複綁定')
+    return
+  }
+  mlMap._3dpnClickBound = true
+
+  mlMap.on('mouseenter', layerId, (e) => {
+    console.log('🖱️ [MapLibre Point] mouseenter:', {
+      OBJECTID: e.features?.[0]?.properties?.OBJECTID,
+      AliasNameTC: e.features?.[0]?.properties?.AliasNameTC
+    })
+    try {
+      mlMap.getCanvas().style.cursor = 'pointer'
+    } catch (err) {}
+    if (map?.getContainer) {
+      map.getContainer().style.cursor = 'pointer'
+    }
+  })
+
+  mlMap.on('mouseleave', layerId, () => {
+    try {
+      mlMap.getCanvas().style.cursor = ''
+    } catch (err) {}
+    if (map?.getContainer) {
+      map.getContainer().style.cursor = ''
+    }
+  })
+
+  mlMap.on('click', layerId, (e) => {
+    if (!maplibreGeoJsonVisible.value) {
+      console.log('ℹ️ [MapLibre Point] 點圖層目前未勾選，略過 onclick')
+      return
+    }
+
+    let feature = (e.features && e.features[0]) || null
+    if (!feature && e.point) {
+      const hits = mlMap.queryRenderedFeatures(e.point, { layers: [layerId] })
+      feature = (hits && hits[0]) || null
+    }
+    if (!feature) {
+      console.warn('⚠️ [MapLibre Point] click 觸發但未能取得 feature')
+      return
+    }
+
+    const props = feature.properties || {}
+    const coords = feature.geometry?.coordinates
+    const mlLngLat =
+      Array.isArray(coords) && coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number'
+        ? [coords[0], coords[1]]
+        : e.lngLat
+          ? [e.lngLat.lng, e.lngLat.lat]
+          : null
+
+    console.log('🎯 [MapLibre Point] onclick 觸發:', {
+      OBJECTID: props.OBJECTID,
+      PedestrianRouteID: props.PedestrianRouteID,
+      AliasNameTC: props.AliasNameTC,
+      AliasNameEN: props.AliasNameEN,
+      StreetNameTC: props.StreetNameTC,
+      mlLngLat
+    })
+
+    if (!mlLngLat) return
+
+    try {
+      if (typeof mlMap.easeTo === 'function') {
+        mlMap.easeTo({ center: mlLngLat, duration: 250 })
+      }
+    } catch (err) {}
+
+    showMaplibreNativeCard(mlMap, mlLngLat, props)
+    setTimeout(() => updateMaplibreCardPosition(mlMap), 280)
+  })
+
+  console.log(`✅ [MapLibre Point] 已成功綁定原生 onclick 至 ${layerId}`)
 }
 
 // 載入並初始化自訂 Leaflet GeoJSON 資料 (3DPN) 與 MapLibre 點圖層
@@ -433,7 +693,7 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
       },
       onEachFeature: (feature, layer) => {
         const props = feature.properties || {}
-        const popupHtml = buildPointPopupHtml(props)
+        const popupHtml = buildPointPopupHtml(props, 'Leaflet')
 
         layer.bindPopup(popupHtml, { maxWidth: 320 })
 
@@ -508,9 +768,11 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
     }
 
     mlMap.moveLayer(layerId)
+    bindMaplibrePointLayerClick(map, mlMap, layerId)
 
-    console.log('✨ [GeoJson] 成功載入 3DPN 點圖層（Leaflet SVG + Popup 已綁定）！')
+    console.log('✨ [GeoJson] 成功載入 3DPN 點圖層（Leaflet + MapLibre onclick 皆已就緒）！')
     logLeafletPointDiagnostics('init-complete')
+    logMaplibrePointDiagnostics('init-complete', layerId)
   } catch (err) {
     console.error('❌ [GeoJson] 載入失敗:', err)
   }
@@ -708,14 +970,23 @@ const captureMapInstance = (layer) => {
   const checkInstance = () => {
     const instance = findInstance()
     if (instance) {
+      const isNewInstance = realMlMap !== instance
+      if (isNewInstance) {
+        removeMaplibreCard()
+      }
       realMlMap = instance
+      if (isNewInstance) {
+        realMlMap._3dpnClickBound = false
+      }
       window.mlMap = realMlMap
 
+      enableMaplibreCanvasPointerEvents(realMlMap, 'capture-instance')
       ensureBackgroundColor(realMlMap, '#eef0f2')
       if (!realMlMap._bgColorListenerAdded) {
         realMlMap._bgColorListenerAdded = true
         realMlMap.on('styledata', () => {
           ensureBackgroundColor(realMlMap, '#eef0f2')
+          enableMaplibreCanvasPointerEvents(realMlMap, 'styledata')
         })
       }
 
@@ -754,6 +1025,8 @@ const captureMapInstance = (layer) => {
 const switchMapSource = () => {
   if (!mapInstance) return
 
+  removeMaplibreCard()
+
   if (currentActiveLayer && mapInstance.hasLayer(currentActiveLayer)) {
     mapInstance.removeLayer(currentActiveLayer)
   }
@@ -787,6 +1060,7 @@ const switchMapSource = () => {
     if (realMlMap) {
       realMlMap.resize()
       ensureBackgroundColor(realMlMap, '#eef0f2')
+      enableMaplibreCanvasPointerEvents(realMlMap, 'switch-source')
       extractAndGroupLayers()
     }
   }, 300)
@@ -1037,9 +1311,9 @@ onMounted(async () => {
                      .replace(/CyansHeiHK%20Regular/g, 'Noto%20Sans%20Regular')
                      .replace(/CyansHeiHK Regular/g, 'Noto Sans Regular')
                      .replace(/Arial%20Regular/g, 'Noto%20Sans%20Regular')
-                     .replace(/Arial Regular/g, 'Noto Sans Regular')
+                     .replace(/Arial Regular/g, 'Noto%20Sans%20Regular')
                      .replace(/Arial%20Bold/g, 'Noto%20Sans%20Bold')
-                     .replace(/Arial Bold/g, 'Noto Sans Bold')
+                     .replace(/Arial Bold/g, 'Noto%20Sans%20Bold')
                      .replace(/Arial/g, 'Noto%20Sans%20Regular')
     }
     return { url: reqUrl }
@@ -1172,6 +1446,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  removeMaplibreCard()
   window.removeEventListener('deviceorientation', handleDeviceOrientation)
 })
 </script>
