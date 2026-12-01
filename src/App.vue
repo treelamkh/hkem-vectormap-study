@@ -167,6 +167,7 @@ let currentActiveLayer = null
 
 // Leaflet 獨立 GeoJSON Layer 實例
 let leafletGeoJsonLayer = null
+let leafletSvgRenderer = null
 
 // 儲存透明 Leaflet 互動 Layer 實例
 let nsrInteractiveLayer = null
@@ -183,6 +184,38 @@ const toHexColor = (val, fallback = '#3388ff') => {
   if (!match) return fallback
   const toHex = (n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0')
   return `#${toHex(match[1])}${toHex(match[2])}${toHex(match[3])}`
+}
+
+// 自動印出 Leaflet 點圖層診斷資訊（無需手動喺 Console 逐句打）
+const logLeafletPointDiagnostics = (reason = '') => {
+  try {
+    const hasMap = !!mapInstance
+    const hasLayer = !!leafletGeoJsonLayer
+    const isOnMap = !!(mapInstance && leafletGeoJsonLayer && mapInstance.hasLayer(leafletGeoJsonLayer))
+    let subLayerCount = 0
+    if (leafletGeoJsonLayer && typeof leafletGeoJsonLayer.getLayers === 'function') {
+      subLayerCount = leafletGeoJsonLayer.getLayers().length
+    }
+
+    const svgInteractive = document.querySelectorAll('.leaflet-overlay-pane svg path.leaflet-interactive').length
+    const canvasInteractive = document.querySelectorAll('.leaflet-overlay-pane canvas.leaflet-interactive').length
+    const overlayPane = document.querySelector('.leaflet-overlay-pane')
+    const overlayStyle = overlayPane ? window.getComputedStyle(overlayPane) : null
+
+    console.log(`🧪 [Leaflet Point Diag | ${reason}]`, {
+      visibleCheckbox: leafletGeoJsonVisible.value,
+      hasMap,
+      hasLayer,
+      isOnMap,
+      subLayerCount,
+      svgInteractiveCount: svgInteractive,
+      canvasInteractiveCount: canvasInteractive,
+      overlayPointerEvents: overlayStyle?.pointerEvents,
+      overlayZIndex: overlayStyle?.zIndex
+    })
+  } catch (err) {
+    console.warn('⚠️ [Leaflet Point Diag] 診斷 log 執行失敗:', err)
+  }
 }
 
 // 確保底層有柔和的背景色（避免高速縮放露底時過於刺眼）
@@ -269,13 +302,24 @@ const togglePanelMinimize = () => {
 
 // 1. 控制 Leaflet GeoJSON Layer 顯隱
 const toggleLeafletGeoJson = () => {
-  if (!mapInstance || !leafletGeoJsonLayer) return
+  if (!mapInstance || !leafletGeoJsonLayer) {
+    console.warn('⚠️ [Leaflet Point] mapInstance 或 leafletGeoJsonLayer 尚未就緒')
+    logLeafletPointDiagnostics('toggle-not-ready')
+    return
+  }
+
   if (leafletGeoJsonVisible.value) {
     leafletGeoJsonLayer.addTo(mapInstance)
-    leafletGeoJsonLayer.bringToFront()
+    if (typeof leafletGeoJsonLayer.bringToFront === 'function') {
+      leafletGeoJsonLayer.bringToFront()
+    }
+    console.log('✅ [Leaflet Point] 已開啟 Leaflet 點圖層並置頂')
   } else {
     mapInstance.removeLayer(leafletGeoJsonLayer)
+    console.log('ℹ️ [Leaflet Point] 已關閉 Leaflet 點圖層')
   }
+
+  setTimeout(() => logLeafletPointDiagnostics('after-toggle'), 150)
 }
 
 // 2. 控制 MapLibre GeoJSON Layer 顯隱
@@ -305,7 +349,60 @@ const updateLabelTextSize = () => {
   })
 }
 
-// 載入並初始化自訂 Leaflet GeoJSON 資料 (3DPN)
+// 產生點圖層 Popup HTML，優先顯示常用屬性，其餘欄位亦完整列出
+const buildPointPopupHtml = (props = {}) => {
+  const priorityKeys = [
+    'OBJECTID',
+    'PedestrianRouteID',
+    'AliasNameTC',
+    'AliasNameEN',
+    'StreetNameTC',
+    'StreetNameEN',
+    'FeatureType',
+    'CrossingFeature',
+    'WheelchairAccess',
+    'WheelchairBarrier',
+    'WeatherProof',
+    'Gradient',
+    'Direction',
+    'ST_CODE',
+    'LastAmendmentDate'
+  ]
+
+  const allKeys = Object.keys(props)
+  const orderedKeys = [
+    ...priorityKeys.filter(k => k in props),
+    ...allKeys.filter(k => !priorityKeys.includes(k))
+  ]
+
+  const rowsHtml = orderedKeys
+    .map(key => {
+      const val = props[key]
+      const displayVal = val === null || val === undefined || val === '' ? '<i>null</i>' : String(val)
+      return `
+        <tr>
+          <td style="padding: 2px 8px 2px 0; font-weight: 600; color: #34495e; white-space: nowrap; vertical-align: top;">${key}</td>
+          <td style="padding: 2px 0; color: #2c3e50; word-break: break-word;">${displayVal}</td>
+        </tr>
+      `
+    })
+    .join('')
+
+  const title = props.AliasNameTC || props.AliasNameEN || props.OBJECTID || '點圖層屬性'
+
+  return `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 12px; line-height: 1.45; max-width: 300px; max-height: 240px; overflow-y: auto; padding: 2px;">
+      <div style="font-weight: 700; font-size: 13px; color: #0984e3; margin-bottom: 6px; padding-bottom: 4px; border-bottom: 1px solid #e1e4e8;">
+        📍 ${title}
+      </div>
+      <table style="border-collapse: collapse; width: 100%;">
+        ${rowsHtml}
+      </table>
+    </div>
+  `
+}
+
+// 載入並初始化自訂 Leaflet GeoJSON 資料 (3DPN) 與 MapLibre 點圖層
 const initCustomGeoJsonLayers = async (map, mlMap) => {
   try {
     const basePath = import.meta.env.BASE_URL || '/'
@@ -313,31 +410,70 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
     const geoJsonData = await res.json()
 
     const L = window.L
+    if (!leafletSvgRenderer) {
+      leafletSvgRenderer = L.svg({ padding: 0.5 })
+    }
 
     if (leafletGeoJsonLayer && map.hasLayer(leafletGeoJsonLayer)) {
       map.removeLayer(leafletGeoJsonLayer)
     }
+
     leafletGeoJsonLayer = L.geoJSON(geoJsonData, {
       pointToLayer: (feature, latlng) => {
         return L.circleMarker(latlng, {
-          radius: 6,
+          renderer: leafletSvgRenderer,
+          radius: 7,
           fillColor: '#ff7675',
           color: '#ffffff',
           weight: 2,
           opacity: 1,
-          fillOpacity: 0.9
+          fillOpacity: 0.95,
+          interactive: true
         })
       },
       onEachFeature: (feature, layer) => {
-        if (feature.properties && feature.properties.name) {
-          layer.bindPopup(`<b>3DPN Point</b><br>${feature.properties.name}`)
-        }
+        const props = feature.properties || {}
+        const popupHtml = buildPointPopupHtml(props)
+
+        layer.bindPopup(popupHtml, { maxWidth: 320 })
+
+        layer.on('mouseover', (e) => {
+          console.log('🖱️ [Leaflet Point] mouseover:', {
+            OBJECTID: props.OBJECTID,
+            AliasNameTC: props.AliasNameTC,
+            latlng: e.latlng
+          })
+          if (map?.getContainer) {
+            map.getContainer().style.cursor = 'pointer'
+          }
+        })
+
+        layer.on('mouseout', () => {
+          if (map?.getContainer) {
+            map.getContainer().style.cursor = ''
+          }
+        })
+
+        layer.on('click', (e) => {
+          console.log('🎯 [Leaflet Point] onclick 觸發:', {
+            OBJECTID: props.OBJECTID,
+            PedestrianRouteID: props.PedestrianRouteID,
+            AliasNameTC: props.AliasNameTC,
+            AliasNameEN: props.AliasNameEN,
+            StreetNameTC: props.StreetNameTC,
+            latlng: e.latlng
+          })
+          L.DomEvent.stopPropagation(e)
+          layer.openPopup(e.latlng)
+        })
       }
     })
 
     if (leafletGeoJsonVisible.value) {
       leafletGeoJsonLayer.addTo(map)
-      leafletGeoJsonLayer.bringToFront()
+      if (typeof leafletGeoJsonLayer.bringToFront === 'function') {
+        leafletGeoJsonLayer.bringToFront()
+      }
     }
 
     const sourceId = 'custom-3dpn-source'
@@ -363,9 +499,9 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
           visibility: maplibreGeoJsonVisible.value ? 'visible' : 'none'
         },
         paint: {
-          'circle-radius': 5,
+          'circle-radius': 6,
           'circle-color': '#0984e3',
-          'circle-stroke-width': 1.5,
+          'circle-stroke-width': 2,
           'circle-stroke-color': '#ffffff'
         }
       })
@@ -373,7 +509,8 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
 
     mlMap.moveLayer(layerId)
 
-    console.log('✨ [GeoJson] 成功載入 3DPN 點圖層！')
+    console.log('✨ [GeoJson] 成功載入 3DPN 點圖層（Leaflet SVG + Popup 已綁定）！')
+    logLeafletPointDiagnostics('init-complete')
   } catch (err) {
     console.error('❌ [GeoJson] 載入失敗:', err)
   }
@@ -884,6 +1021,9 @@ onMounted(async () => {
   mapInstance = map
 
   map.on('zoom', () => { currentZoom.value = Number(map.getZoom().toFixed(1)) })
+  map.on('popupopen', (e) => {
+    console.log('💬 [Leaflet Popup] popupopen 觸發:', e.popup?.getLatLng())
+  })
 
   const fontTransform = (url) => {
     let reqUrl = url
