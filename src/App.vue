@@ -195,12 +195,17 @@ let currentActiveLayer = null
 // Leaflet 3DPN Auto Cluster LayerGroup 與原始 GeoJSON 快取
 let leaflet3dpnClusterGroup = null
 let leaflet3dpnRawGeoJson = null
+let leaflet3dpnAnimFrameId = null
 let leafletSvgRenderer = null
 
 // StopIDFull Leaflet Auto Cluster LayerGroup 與原始資料快取
 let stopLeafletClusterGroup = null
 let stopRawGeoJsonData = null
+let stopLeafletAnimFrameId = null
 let leafletClustersMoveEndHandler = null
+
+// MapLibre Cluster Animation 狀態
+let mlClusterPulseTimer = null
 
 // 儲存透明 Leaflet 互動 Layer 實例
 let nsrInteractiveLayer = null
@@ -393,6 +398,99 @@ const togglePanelMinimize = () => {
   isPanelMinimized.value = !isPanelMinimized.value
 }
 
+// 播放 Leaflet Cluster 圓圈彈開／縮放動畫
+const animateLeafletClusterCircles = (circleEntries = [], durationMs = 190, is3dpn = true) => {
+  if (!circleEntries.length) return
+
+  if (is3dpn && leaflet3dpnAnimFrameId) {
+    cancelAnimationFrame(leaflet3dpnAnimFrameId)
+    leaflet3dpnAnimFrameId = null
+  }
+  if (!is3dpn && stopLeafletAnimFrameId) {
+    cancelAnimationFrame(stopLeafletAnimFrameId)
+    stopLeafletAnimFrameId = null
+  }
+
+  const startTime = performance.now()
+  const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3)
+
+  const step = (now) => {
+    const elapsed = now - startTime
+    const rawT = Math.min(1, elapsed / durationMs)
+    const eased = easeOutCubic(rawT)
+
+    for (const entry of circleEntries) {
+      if (!entry?.circle || typeof entry.circle.setRadius !== 'function') continue
+      const startR = entry.targetRadius * 0.35
+      const currentR = startR + (entry.targetRadius - startR) * eased
+      try {
+        entry.circle.setRadius(currentR)
+      } catch (e) {}
+    }
+
+    if (rawT < 1) {
+      const nextId = requestAnimationFrame(step)
+      if (is3dpn) leaflet3dpnAnimFrameId = nextId
+      else stopLeafletAnimFrameId = nextId
+    } else {
+      for (const entry of circleEntries) {
+        try {
+          entry.circle.setRadius(entry.targetRadius)
+        } catch (e) {}
+      }
+      if (is3dpn) leaflet3dpnAnimFrameId = null
+      else stopLeafletAnimFrameId = null
+    }
+  }
+
+  const frameId = requestAnimationFrame(step)
+  if (is3dpn) leaflet3dpnAnimFrameId = frameId
+  else stopLeafletAnimFrameId = frameId
+}
+
+// 觸發 MapLibre Cluster 圓圈半徑過渡動畫（配合 circle-radius-transition）
+const triggerMaplibreClusterAnimation = (mlMap) => {
+  if (!mlMap) return
+  if (mlClusterPulseTimer) {
+    clearTimeout(mlClusterPulseTimer)
+    mlClusterPulseTimer = null
+  }
+
+  const applyRadius = (layerId, scale = 1) => {
+    if (!mlMap.getLayer(layerId)) return
+    const is3dpn = layerId === ML_3DPN_CLUSTER_LAYER_ID
+    const r1 = Math.round(15 * scale)
+    const r2 = Math.round(21 * scale)
+    const r3 = Math.round(27 * scale)
+    const threshold1 = is3dpn ? 10 : 15
+    const threshold2 = is3dpn ? 50 : 60
+
+    try {
+      mlMap.setPaintProperty(layerId, 'circle-radius', [
+        'step',
+        ['get', 'point_count'],
+        r1,
+        threshold1,
+        r2,
+        threshold2,
+        r3
+      ])
+    } catch (e) {}
+  }
+
+  applyRadius(ML_3DPN_CLUSTER_LAYER_ID, 0.55)
+  applyRadius(ML_STOP_CLUSTER_LAYER_ID, 0.55)
+
+  requestAnimationFrame(() => {
+    applyRadius(ML_3DPN_CLUSTER_LAYER_ID, 1)
+    applyRadius(ML_STOP_CLUSTER_LAYER_ID, 1)
+  })
+
+  mlClusterPulseTimer = setTimeout(() => {
+    mlClusterPulseTimer = null
+  }, 220)
+}
+
 // 輕量 Leaflet 點位分組計算：autoCluster = true 時按像素半徑聚合，false 時輸出全部原始單點
 const computeLeafletClusters = (map, geoJsonData, clusterRadiusPx = 52, clusterMaxZoom = 16, autoCluster = true) => {
   if (!map || !geoJsonData || !Array.isArray(geoJsonData.features)) return []
@@ -478,7 +576,7 @@ const computeLeafletClusters = (map, geoJsonData, clusterRadiusPx = 52, clusterM
   return items
 }
 
-// 重新繪製 Leaflet 3DPN 圖層（依 isAutoClusterEnabled 決定是否聚合）
+// 重新繪製 Leaflet 3DPN 圖層（附帶 Cluster 彈開動畫）
 const renderLeaflet3dpnClusters = (map = mapInstance) => {
   if (!map || !leaflet3dpnClusterGroup || !leaflet3dpnRawGeoJson) return
 
@@ -496,15 +594,16 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
   }
 
   const clusters = computeLeafletClusters(map, leaflet3dpnRawGeoJson, 50, 16, isAutoClusterEnabled.value)
+  const animatedClusters = []
 
   clusters.forEach(item => {
     if (item.isCluster) {
-      const radius = item.count >= 50 ? 22 : item.count >= 10 ? 17 : 13
+      const targetRadius = item.count >= 50 ? 22 : item.count >= 10 ? 17 : 13
       const fillColor = item.count >= 50 ? '#d63031' : item.count >= 10 ? '#e17055' : '#ff7675'
 
       const circle = L.circleMarker([item.lat, item.lng], {
         renderer: leafletSvgRenderer,
-        radius,
+        radius: Math.max(4, targetRadius * 0.35),
         fillColor,
         color: '#ffffff',
         weight: 2,
@@ -515,11 +614,11 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
 
       const labelText = item.count >= 1000 ? `${(item.count / 1000).toFixed(1)}k` : String(item.count)
       const labelIcon = L.divIcon({
-        className: 'leaflet-3dpn-cluster-label',
+        className: 'leaflet-3dpn-cluster-label leaflet-cluster-anim-badge',
         html: `<div style="
-          width: ${radius * 2}px;
-          height: ${radius * 2}px;
-          line-height: ${radius * 2}px;
+          width: ${targetRadius * 2}px;
+          height: ${targetRadius * 2}px;
+          line-height: ${targetRadius * 2}px;
           text-align: center;
           color: #ffffff;
           font-size: 11px;
@@ -527,8 +626,8 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
           pointer-events: none;
           text-shadow: 0 1px 2px rgba(0,0,0,0.45);
         ">${labelText}</div>`,
-        iconSize: [radius * 2, radius * 2],
-        iconAnchor: [radius, radius]
+        iconSize: [targetRadius * 2, targetRadius * 2],
+        iconAnchor: [targetRadius, targetRadius]
       })
 
       const labelMarker = L.marker([item.lat, item.lng], {
@@ -551,6 +650,7 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
 
       leaflet3dpnClusterGroup.addLayer(circle)
       leaflet3dpnClusterGroup.addLayer(labelMarker)
+      animatedClusters.push({ circle, targetRadius })
     } else {
       const marker = L.circleMarker([item.lat, item.lng], {
         renderer: leafletSvgRenderer,
@@ -602,6 +702,10 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
 
   if (map.hasLayer(leaflet3dpnClusterGroup) && typeof leaflet3dpnClusterGroup.bringToFront === 'function') {
     leaflet3dpnClusterGroup.bringToFront()
+  }
+
+  if (isAutoClusterEnabled.value && animatedClusters.length > 0) {
+    animateLeafletClusterCircles(animatedClusters, 190, true)
   }
 }
 
@@ -773,6 +877,10 @@ const syncMaplibre3dpnLayersVisibility = (mlMap, visible) => {
     mlMap.setLayoutProperty(ML_3DPN_POINT_LAYER_ID, 'visibility', pointVis)
     try { mlMap.moveLayer(ML_3DPN_POINT_LAYER_ID) } catch (e) {}
   }
+
+  if (visible && isAutoClusterEnabled.value) {
+    triggerMaplibreClusterAnimation(mlMap)
+  }
 }
 
 // 2. 控制 MapLibre GeoJSON Layer 顯隱 (3DPN)
@@ -907,7 +1015,7 @@ const convertStopArrayToGeoJson = (rawArray = []) => {
   }
 }
 
-// 重新繪製 Leaflet StopIDFull 圖層（依 isAutoClusterEnabled 決定是否聚合）
+// 重新繪製 Leaflet StopIDFull 圖層（附帶 Cluster 彈開動畫）
 const renderStopLeafletClusters = (map = mapInstance) => {
   if (!map || !stopLeafletClusterGroup || !stopRawGeoJsonData) return
 
@@ -925,15 +1033,16 @@ const renderStopLeafletClusters = (map = mapInstance) => {
   }
 
   const clusters = computeLeafletClusters(map, stopRawGeoJsonData, 52, 16, isAutoClusterEnabled.value)
+  const animatedClusters = []
 
   clusters.forEach(item => {
     if (item.isCluster) {
-      const radius = item.count >= 60 ? 22 : item.count >= 15 ? 17 : 13
+      const targetRadius = item.count >= 60 ? 22 : item.count >= 15 ? 17 : 13
       const fillColor = item.count >= 60 ? '#00796b' : item.count >= 15 ? '#009688' : '#26a69a'
 
       const circle = L.circleMarker([item.lat, item.lng], {
         renderer: leafletSvgRenderer,
-        radius,
+        radius: Math.max(4, targetRadius * 0.35),
         fillColor,
         color: '#ffffff',
         weight: 2,
@@ -944,11 +1053,11 @@ const renderStopLeafletClusters = (map = mapInstance) => {
 
       const labelText = item.count >= 1000 ? `${(item.count / 1000).toFixed(1)}k` : String(item.count)
       const labelIcon = L.divIcon({
-        className: 'leaflet-stop-cluster-label',
+        className: 'leaflet-stop-cluster-label leaflet-cluster-anim-badge',
         html: `<div style="
-          width: ${radius * 2}px;
-          height: ${radius * 2}px;
-          line-height: ${radius * 2}px;
+          width: ${targetRadius * 2}px;
+          height: ${targetRadius * 2}px;
+          line-height: ${targetRadius * 2}px;
           text-align: center;
           color: #ffffff;
           font-size: 11px;
@@ -956,8 +1065,8 @@ const renderStopLeafletClusters = (map = mapInstance) => {
           pointer-events: none;
           text-shadow: 0 1px 2px rgba(0,0,0,0.45);
         ">${labelText}</div>`,
-        iconSize: [radius * 2, radius * 2],
-        iconAnchor: [radius, radius]
+        iconSize: [targetRadius * 2, targetRadius * 2],
+        iconAnchor: [targetRadius, targetRadius]
       })
 
       const labelMarker = L.marker([item.lat, item.lng], {
@@ -979,6 +1088,7 @@ const renderStopLeafletClusters = (map = mapInstance) => {
 
       stopLeafletClusterGroup.addLayer(circle)
       stopLeafletClusterGroup.addLayer(labelMarker)
+      animatedClusters.push({ circle, targetRadius })
     } else {
       const stopType = item.props?.type || ''
       const fillColor = stopType === 'BUS' ? '#00b894' : '#e17055'
@@ -1014,6 +1124,10 @@ const renderStopLeafletClusters = (map = mapInstance) => {
 
   if (map.hasLayer(stopLeafletClusterGroup) && typeof stopLeafletClusterGroup.bringToFront === 'function') {
     stopLeafletClusterGroup.bringToFront()
+  }
+
+  if (isAutoClusterEnabled.value && animatedClusters.length > 0) {
+    animateLeafletClusterCircles(animatedClusters, 190, false)
   }
 }
 
@@ -1081,6 +1195,10 @@ const syncStopMaplibreLayersVisibility = (mlMap, visible) => {
     mlMap.setLayoutProperty(ML_STOP_POINT_LAYER_ID, 'visibility', pointVis)
     try { mlMap.moveLayer(ML_STOP_POINT_LAYER_ID) } catch (e) {}
   }
+
+  if (visible && isAutoClusterEnabled.value) {
+    triggerMaplibreClusterAnimation(mlMap)
+  }
 }
 
 // 切換 Auto Clustering 開關（apply auto clustering / disable auto clustering）
@@ -1133,6 +1251,15 @@ const toggleStopMaplibreLayer = () => {
 const bindStopMaplibreEvents = (map, mlMap) => {
   if (!map || !mlMap || mlMap._stopClickBound) return
   mlMap._stopClickBound = true
+
+  if (!mlMap._stopClusterAnimZoomBound) {
+    mlMap._stopClusterAnimZoomBound = true
+    mlMap.on('zoomend', () => {
+      if (stopMaplibreVisible.value && isAutoClusterEnabled.value) {
+        triggerMaplibreClusterAnimation(mlMap)
+      }
+    })
+  }
 
   mlMap.on('mouseenter', ML_STOP_CLUSTER_LAYER_ID, () => {
     try { mlMap.getCanvas().style.cursor = 'pointer' } catch (e) {}
@@ -1287,6 +1414,10 @@ const initStopIdFullLayers = async (map, mlMap) => {
             60,
             27
           ],
+          'circle-radius-transition': {
+            duration: 190,
+            delay: 0
+          },
           'circle-stroke-width': 2.5,
           'circle-stroke-color': '#ffffff',
           'circle-opacity': 0.92
@@ -1354,6 +1485,15 @@ const initStopIdFullLayers = async (map, mlMap) => {
 const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
   if (!map || !mlMap || !layerId) return
   enableMaplibreCanvasPointerEvents(mlMap, 'bind-click')
+
+  if (!mlMap._3dpnClusterAnimZoomBound) {
+    mlMap._3dpnClusterAnimZoomBound = true
+    mlMap.on('zoomend', () => {
+      if (maplibreGeoJsonVisible.value && isAutoClusterEnabled.value) {
+        triggerMaplibreClusterAnimation(mlMap)
+      }
+    })
+  }
 
   if (mlMap._3dpnClickBound) {
     console.log('ℹ️ [MapLibre Point + Cluster] click 事件已綁定，略過重複綁定')
@@ -1573,6 +1713,10 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
             50,
             27
           ],
+          'circle-radius-transition': {
+            duration: 190,
+            delay: 0
+          },
           'circle-stroke-width': 2.5,
           'circle-stroke-color': '#ffffff',
           'circle-opacity': 0.92
@@ -1832,7 +1976,9 @@ const captureMapInstance = (layer) => {
       realMlMap = instance
       if (isNewInstance) {
         realMlMap._3dpnClickBound = false
+        realMlMap._3dpnClusterAnimZoomBound = false
         realMlMap._stopClickBound = false
+        realMlMap._stopClusterAnimZoomBound = false
       }
       window.mlMap = realMlMap
 
@@ -2303,6 +2449,9 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (leaflet3dpnAnimFrameId) cancelAnimationFrame(leaflet3dpnAnimFrameId)
+  if (stopLeafletAnimFrameId) cancelAnimationFrame(stopLeafletAnimFrameId)
+  if (mlClusterPulseTimer) clearTimeout(mlClusterPulseTimer)
   removeMaplibreCard()
   window.removeEventListener('deviceorientation', handleDeviceOrientation)
 })
@@ -2438,6 +2587,21 @@ onUnmounted(() => {
   border-color: #0984e3;
   color: #fff;
   font-weight: bold;
+}
+
+@keyframes clusterBadgePop {
+  0% {
+    transform: scale(0.35);
+    opacity: 0.4;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+:deep(.leaflet-cluster-anim-badge) {
+  animation: clusterBadgePop 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .custom-layers-section {
