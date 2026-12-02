@@ -45,16 +45,38 @@
             </button>
           </div>
 
+          <!-- Auto Clustering 全域 On/Off 切換掣 -->
+          <div class="info-row">
+            <label>Auto Clustering:</label>
+            <button
+              type="button"
+              class="cluster-toggle-btn"
+              :class="{ active: isAutoClusterEnabled }"
+              @click="toggleAutoClustering"
+            >
+              {{ isAutoClusterEnabled ? '已開啟 (ON)' : '已關閉 (OFF)' }}
+            </button>
+          </div>
+
           <!-- 自訂 GeoJSON 獨立控制專區 -->
           <div class="custom-layers-section">
-            <div class="section-title">📍 圖層控制 (GeoJSON)</div>
+            <div class="section-title">📍 圖層控制 (GeoJSON & StopIDFull)</div>
             <div class="info-row custom-layer-row">
-              <span class="layer-label">Leaflet 點圖層</span>
+              <span class="layer-label">Leaflet 點圖層 (3DPN · Cluster)</span>
               <input type="checkbox" v-model="leafletGeoJsonVisible" @change="toggleLeafletGeoJson" />
             </div>
             <div class="info-row custom-layer-row">
-              <span class="layer-label">MapLibre 點圖層</span>
+              <span class="layer-label">MapLibre 點圖層 (3DPN · Cluster)</span>
               <input type="checkbox" v-model="maplibreGeoJsonVisible" @change="toggleMaplibreGeoJson" />
+            </div>
+            <!-- StopIDFull 獨立雙圖層開關 -->
+            <div class="info-row custom-layer-row">
+              <span class="layer-label">Leaflet 車站圖層 (StopIDFull · Cluster)</span>
+              <input type="checkbox" v-model="stopLeafletVisible" @change="toggleStopLeafletLayer" />
+            </div>
+            <div class="info-row custom-layer-row">
+              <span class="layer-label">MapLibre 車站圖層 (StopIDFull · Cluster)</span>
+              <input type="checkbox" v-model="stopMaplibreVisible" @change="toggleStopMaplibreLayer" />
             </div>
             <!-- TrafficSpeed 獨立圖層開關 -->
             <div class="info-row custom-layer-row">
@@ -138,11 +160,16 @@ const onlineMapType = ref('LandsD')   // Dropdown: 線上地圖選項 ('LandsD' 
 
 const searchKeyword = ref('')
 const isGyroActive = ref(false)
+const isAutoClusterEnabled = ref(true)
 const isPanelMinimized = ref(false)
 
-// 預設關閉 Leaflet 點圖層
+// 預設關閉 Leaflet 點圖層 (3DPN) 與 MapLibre 點圖層 (3DPN)
 const leafletGeoJsonVisible = ref(false)
 const maplibreGeoJsonVisible = ref(false)
+
+// StopIDFull 獨立雙圖層開關（預設關閉）
+const stopLeafletVisible = ref(false)
+const stopMaplibreVisible = ref(false)
 
 // TrafficSpeed 獨立圖層開關（預設關閉）
 const trafficSpeedVisible = ref(false)
@@ -165,9 +192,15 @@ let glLayerHkem = null
 let glLayerDebug = null
 let currentActiveLayer = null
 
-// Leaflet 獨立 GeoJSON Layer 實例
-let leafletGeoJsonLayer = null
+// Leaflet 3DPN Auto Cluster LayerGroup 與原始 GeoJSON 快取
+let leaflet3dpnClusterGroup = null
+let leaflet3dpnRawGeoJson = null
 let leafletSvgRenderer = null
+
+// StopIDFull Leaflet Auto Cluster LayerGroup 與原始資料快取
+let stopLeafletClusterGroup = null
+let stopRawGeoJsonData = null
+let leafletClustersMoveEndHandler = null
 
 // 儲存透明 Leaflet 互動 Layer 實例
 let nsrInteractiveLayer = null
@@ -179,6 +212,16 @@ let mlPopupMoveHandler = null
 
 // 儲存按 Zoom Level 分類的動態圖層清單
 const dynamicLayersByZoom = ref({})
+
+const ML_3DPN_SOURCE_ID = 'custom-3dpn-source'
+const ML_3DPN_POINT_LAYER_ID = 'custom-3dpn-maplibre-layer'
+const ML_3DPN_CLUSTER_LAYER_ID = 'custom-3dpn-cluster-layer'
+const ML_3DPN_CLUSTER_COUNT_LAYER_ID = 'custom-3dpn-cluster-count-layer'
+
+const ML_STOP_SOURCE_ID = 'custom-stop-source'
+const ML_STOP_POINT_LAYER_ID = 'custom-stop-maplibre-layer'
+const ML_STOP_CLUSTER_LAYER_ID = 'custom-stop-cluster-layer'
+const ML_STOP_CLUSTER_COUNT_LAYER_ID = 'custom-stop-cluster-count-layer'
 
 // 將顏色標準化為 6 位 #rrggbb hex，避免 <input type="color"> 警告
 const toHexColor = (val, fallback = '#3388ff') => {
@@ -210,15 +253,15 @@ const enableMaplibreCanvasPointerEvents = (mlMap, reason = '') => {
   }
 }
 
-// 自動印出 Leaflet 點圖層診斷資訊
+// 自動印出 Leaflet 3DPN Auto Cluster 點圖層診斷資訊
 const logLeafletPointDiagnostics = (reason = '') => {
   try {
     const hasMap = !!mapInstance
-    const hasLayer = !!leafletGeoJsonLayer
-    const isOnMap = !!(mapInstance && leafletGeoJsonLayer && mapInstance.hasLayer(leafletGeoJsonLayer))
+    const hasLayer = !!leaflet3dpnClusterGroup
+    const isOnMap = !!(mapInstance && leaflet3dpnClusterGroup && mapInstance.hasLayer(leaflet3dpnClusterGroup))
     let subLayerCount = 0
-    if (leafletGeoJsonLayer && typeof leafletGeoJsonLayer.getLayers === 'function') {
-      subLayerCount = leafletGeoJsonLayer.getLayers().length
+    if (leaflet3dpnClusterGroup && typeof leaflet3dpnClusterGroup.getLayers === 'function') {
+      subLayerCount = leaflet3dpnClusterGroup.getLayers().length
     }
 
     const svgInteractive = document.querySelectorAll('.leaflet-overlay-pane svg path.leaflet-interactive').length
@@ -226,8 +269,9 @@ const logLeafletPointDiagnostics = (reason = '') => {
     const overlayPane = document.querySelector('.leaflet-overlay-pane')
     const overlayStyle = overlayPane ? window.getComputedStyle(overlayPane) : null
 
-    console.log(`🧪 [Leaflet Point Diag | ${reason}]`, {
+    console.log(`🧪 [Leaflet 3DPN Cluster Diag | ${reason}]`, {
       visibleCheckbox: leafletGeoJsonVisible.value,
+      autoClusterEnabled: isAutoClusterEnabled.value,
       hasMap,
       hasLayer,
       isOnMap,
@@ -238,21 +282,26 @@ const logLeafletPointDiagnostics = (reason = '') => {
       overlayZIndex: overlayStyle?.zIndex
     })
   } catch (err) {
-    console.warn('⚠️ [Leaflet Point Diag] 診斷 log 執行失敗:', err)
+    console.warn('⚠️ [Leaflet 3DPN Cluster Diag] 診斷 log 執行失敗:', err)
   }
 }
 
-// 自動印出 MapLibre 點圖層診斷資訊
-const logMaplibrePointDiagnostics = (reason = '', layerId = 'custom-3dpn-maplibre-layer') => {
+// 自動印出 MapLibre 點圖層與 Auto Clustering 診斷資訊
+const logMaplibrePointDiagnostics = (reason = '', layerId = ML_3DPN_POINT_LAYER_ID) => {
   try {
     const hasMl = !!realMlMap
-    const hasLayer = !!(realMlMap && realMlMap.getLayer(layerId))
-    const vis = hasLayer ? realMlMap.getLayoutProperty(layerId, 'visibility') : null
+    const hasPointLayer = !!(realMlMap && realMlMap.getLayer(layerId))
+    const hasClusterLayer = !!(realMlMap && realMlMap.getLayer(ML_3DPN_CLUSTER_LAYER_ID))
+    const hasCountLayer = !!(realMlMap && realMlMap.getLayer(ML_3DPN_CLUSTER_COUNT_LAYER_ID))
+    const vis = hasPointLayer ? realMlMap.getLayoutProperty(layerId, 'visibility') : null
     const canvas = realMlMap?.getCanvas?.()
     console.log(`🧪 [MapLibre Point Diag | ${reason}]`, {
       visibleCheckbox: maplibreGeoJsonVisible.value,
+      autoClusterEnabled: isAutoClusterEnabled.value,
       hasMl,
-      hasLayer,
+      hasPointLayer,
+      hasClusterLayer,
+      hasCountLayer,
       visibility: vis,
       clickBound: !!realMlMap?._3dpnClickBound,
       canvasPointerEvents: canvas ? window.getComputedStyle(canvas).pointerEvents : null
@@ -344,23 +393,238 @@ const togglePanelMinimize = () => {
   isPanelMinimized.value = !isPanelMinimized.value
 }
 
-// 1. 控制 Leaflet GeoJSON Layer 顯隱
+// 輕量 Leaflet 點位分組計算：autoCluster = true 時按像素半徑聚合，false 時輸出全部原始單點
+const computeLeafletClusters = (map, geoJsonData, clusterRadiusPx = 52, clusterMaxZoom = 16, autoCluster = true) => {
+  if (!map || !geoJsonData || !Array.isArray(geoJsonData.features)) return []
+
+  const zoom = map.getZoom()
+  const bounds = map.getBounds()
+  const paddedBounds = bounds ? bounds.pad(0.15) : null
+
+  const visiblePoints = []
+  for (const feat of geoJsonData.features) {
+    const coords = feat?.geometry?.coordinates
+    if (!Array.isArray(coords) || coords.length < 2) continue
+    const lng = Number(coords[0])
+    const lat = Number(coords[1])
+    if (Number.isNaN(lat) || Number.isNaN(lng)) continue
+    if (paddedBounds && !paddedBounds.contains([lat, lng])) continue
+
+    const pt = map.latLngToLayerPoint([lat, lng])
+    visiblePoints.push({
+      lat,
+      lng,
+      x: pt.x,
+      y: pt.y,
+      props: feat.properties || {}
+    })
+  }
+
+  if (!autoCluster || zoom >= clusterMaxZoom) {
+    return visiblePoints.map(p => ({
+      isCluster: false,
+      count: 1,
+      lat: p.lat,
+      lng: p.lng,
+      props: p.props
+    }))
+  }
+
+  const radiusSq = clusterRadiusPx * clusterRadiusPx
+  const visited = new Uint8Array(visiblePoints.length)
+  const items = []
+
+  for (let i = 0; i < visiblePoints.length; i++) {
+    if (visited[i]) continue
+    visited[i] = 1
+
+    const seed = visiblePoints[i]
+    const members = [seed]
+    let sumLat = seed.lat
+    let sumLng = seed.lng
+
+    for (let j = i + 1; j < visiblePoints.length; j++) {
+      if (visited[j]) continue
+      const cand = visiblePoints[j]
+      const dx = cand.x - seed.x
+      const dy = cand.y - seed.y
+      if (dx * dx + dy * dy <= radiusSq) {
+        visited[j] = 1
+        members.push(cand)
+        sumLat += cand.lat
+        sumLng += cand.lng
+      }
+    }
+
+    if (members.length > 1) {
+      items.push({
+        isCluster: true,
+        count: members.length,
+        lat: sumLat / members.length,
+        lng: sumLng / members.length,
+        members
+      })
+    } else {
+      items.push({
+        isCluster: false,
+        count: 1,
+        lat: seed.lat,
+        lng: seed.lng,
+        props: seed.props
+      })
+    }
+  }
+
+  return items
+}
+
+// 重新繪製 Leaflet 3DPN 圖層（依 isAutoClusterEnabled 決定是否聚合）
+const renderLeaflet3dpnClusters = (map = mapInstance) => {
+  if (!map || !leaflet3dpnClusterGroup || !leaflet3dpnRawGeoJson) return
+
+  const L = window.L
+  if (!L) return
+
+  leaflet3dpnClusterGroup.clearLayers()
+
+  if (!leafletGeoJsonVisible.value) {
+    return
+  }
+
+  if (!leafletSvgRenderer) {
+    leafletSvgRenderer = L.svg({ padding: 0.5 })
+  }
+
+  const clusters = computeLeafletClusters(map, leaflet3dpnRawGeoJson, 50, 16, isAutoClusterEnabled.value)
+
+  clusters.forEach(item => {
+    if (item.isCluster) {
+      const radius = item.count >= 50 ? 22 : item.count >= 10 ? 17 : 13
+      const fillColor = item.count >= 50 ? '#d63031' : item.count >= 10 ? '#e17055' : '#ff7675'
+
+      const circle = L.circleMarker([item.lat, item.lng], {
+        renderer: leafletSvgRenderer,
+        radius,
+        fillColor,
+        color: '#ffffff',
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.92,
+        interactive: true
+      })
+
+      const labelText = item.count >= 1000 ? `${(item.count / 1000).toFixed(1)}k` : String(item.count)
+      const labelIcon = L.divIcon({
+        className: 'leaflet-3dpn-cluster-label',
+        html: `<div style="
+          width: ${radius * 2}px;
+          height: ${radius * 2}px;
+          line-height: ${radius * 2}px;
+          text-align: center;
+          color: #ffffff;
+          font-size: 11px;
+          font-weight: 700;
+          pointer-events: none;
+          text-shadow: 0 1px 2px rgba(0,0,0,0.45);
+        ">${labelText}</div>`,
+        iconSize: [radius * 2, radius * 2],
+        iconAnchor: [radius, radius]
+      })
+
+      const labelMarker = L.marker([item.lat, item.lng], {
+        icon: labelIcon,
+        interactive: false
+      })
+
+      circle.on('mouseover', () => {
+        if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
+      })
+      circle.on('mouseout', () => {
+        if (map?.getContainer) map.getContainer().style.cursor = ''
+      })
+      circle.on('click', (e) => {
+        L.DomEvent.stopPropagation(e)
+        const nextZoom = Math.min(20, Number((map.getZoom() + 2).toFixed(1)))
+        console.log('🔍 [Leaflet 3DPN Cluster] 點擊放大:', { count: item.count, nextZoom })
+        map.setView([item.lat, item.lng], nextZoom, { animate: true })
+      })
+
+      leaflet3dpnClusterGroup.addLayer(circle)
+      leaflet3dpnClusterGroup.addLayer(labelMarker)
+    } else {
+      const marker = L.circleMarker([item.lat, item.lng], {
+        renderer: leafletSvgRenderer,
+        radius: 7,
+        fillColor: '#ff7675',
+        color: '#ffffff',
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.95,
+        interactive: true
+      })
+
+      const popupHtml = buildPointPopupHtml(item.props, 'Leaflet · 3DPN')
+      marker.bindPopup(popupHtml, { maxWidth: 320 })
+
+      marker.on('mouseover', (e) => {
+        console.log('🖱️ [Leaflet 3DPN Point] mouseover:', {
+          OBJECTID: item.props?.OBJECTID,
+          AliasNameTC: item.props?.AliasNameTC,
+          latlng: e.latlng
+        })
+        if (map?.getContainer) {
+          map.getContainer().style.cursor = 'pointer'
+        }
+      })
+
+      marker.on('mouseout', () => {
+        if (map?.getContainer) {
+          map.getContainer().style.cursor = ''
+        }
+      })
+
+      marker.on('click', (e) => {
+        console.log('🎯 [Leaflet 3DPN Point] onclick 觸發:', {
+          OBJECTID: item.props?.OBJECTID,
+          PedestrianRouteID: item.props?.PedestrianRouteID,
+          AliasNameTC: item.props?.AliasNameTC,
+          AliasNameEN: item.props?.AliasNameEN,
+          StreetNameTC: item.props?.StreetNameTC,
+          latlng: e.latlng
+        })
+        L.DomEvent.stopPropagation(e)
+        marker.openPopup(e.latlng)
+      })
+
+      leaflet3dpnClusterGroup.addLayer(marker)
+    }
+  })
+
+  if (map.hasLayer(leaflet3dpnClusterGroup) && typeof leaflet3dpnClusterGroup.bringToFront === 'function') {
+    leaflet3dpnClusterGroup.bringToFront()
+  }
+}
+
+// 1. 控制 Leaflet GeoJSON Layer 顯隱 (3DPN)
 const toggleLeafletGeoJson = () => {
-  if (!mapInstance || !leafletGeoJsonLayer) {
-    console.warn('⚠️ [Leaflet Point] mapInstance 或 leafletGeoJsonLayer 尚未就緒')
+  if (!mapInstance || !leaflet3dpnClusterGroup) {
+    console.warn('⚠️ [Leaflet 3DPN] mapInstance 或 leaflet3dpnClusterGroup 尚未就緒')
     logLeafletPointDiagnostics('toggle-not-ready')
     return
   }
 
   if (leafletGeoJsonVisible.value) {
-    leafletGeoJsonLayer.addTo(mapInstance)
-    if (typeof leafletGeoJsonLayer.bringToFront === 'function') {
-      leafletGeoJsonLayer.bringToFront()
+    if (!mapInstance.hasLayer(leaflet3dpnClusterGroup)) {
+      leaflet3dpnClusterGroup.addTo(mapInstance)
     }
-    console.log('✅ [Leaflet Point] 已開啟 Leaflet 點圖層並置頂')
+    renderLeaflet3dpnClusters(mapInstance)
+    console.log(`✅ [Leaflet 3DPN] 已開啟點圖層（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
   } else {
-    mapInstance.removeLayer(leafletGeoJsonLayer)
-    console.log('ℹ️ [Leaflet Point] 已關閉 Leaflet 點圖層')
+    leaflet3dpnClusterGroup.clearLayers()
+    if (mapInstance.hasLayer(leaflet3dpnClusterGroup)) {
+      mapInstance.removeLayer(leaflet3dpnClusterGroup)
+    }
+    console.log('ℹ️ [Leaflet 3DPN] 已關閉點圖層')
   }
 
   setTimeout(() => logLeafletPointDiagnostics('after-toggle'), 150)
@@ -390,7 +654,6 @@ const updateMaplibreCardPosition = (mlMap) => {
     let left = Math.round(pt.x - cardWidth / 2)
     let top = Math.round(pt.y - cardHeight - 16)
 
-    // 避免超出容器頂部或左右邊界
     if (top < 12) {
       top = Math.round(pt.y + 16)
     }
@@ -405,7 +668,7 @@ const updateMaplibreCardPosition = (mlMap) => {
 }
 
 // 在 MapLibre 容器內顯示原生浮動屬性卡片
-const showMaplibreNativeCard = (mlMap, lngLat, props) => {
+const showMaplibreNativeCard = (mlMap, lngLat, props, sourceTag = 'MapLibre') => {
   if (!mlMap || typeof mlMap.getCanvas !== 'function') return
   const canvas = mlMap.getCanvas()
   const host = canvas?.parentElement || mapContainer.value
@@ -452,7 +715,7 @@ const showMaplibreNativeCard = (mlMap, lngLat, props) => {
 
   const body = document.createElement('div')
   body.style.paddingRight = '18px'
-  body.innerHTML = buildPointPopupHtml(props, 'MapLibre')
+  body.innerHTML = buildPointPopupHtml(props, sourceTag)
 
   card.appendChild(closeBtn)
   card.appendChild(body)
@@ -473,6 +736,7 @@ const showMaplibreNativeCard = (mlMap, lngLat, props) => {
 
   const rect = card.getBoundingClientRect()
   console.log('🪟 [MapLibre Card] 已建立並顯示於畫面:', {
+    sourceTag,
     lngLat,
     left: Math.round(rect.left),
     top: Math.round(rect.top),
@@ -482,31 +746,56 @@ const showMaplibreNativeCard = (mlMap, lngLat, props) => {
   })
 }
 
-// 2. 控制 MapLibre GeoJSON Layer 顯隱
+// 同步 MapLibre 3DPN 單點與 Cluster 圖層順序、filter 及顯隱
+const syncMaplibre3dpnLayersVisibility = (mlMap, visible) => {
+  if (!mlMap) return
+  const pointVis = visible ? 'visible' : 'none'
+  const clusterVis = visible && isAutoClusterEnabled.value ? 'visible' : 'none'
+
+  if (mlMap.getLayer(ML_3DPN_POINT_LAYER_ID)) {
+    try {
+      mlMap.setFilter(
+        ML_3DPN_POINT_LAYER_ID,
+        isAutoClusterEnabled.value ? ['!', ['has', 'point_count']] : ['all']
+      )
+    } catch (e) {}
+  }
+
+  if (mlMap.getLayer(ML_3DPN_CLUSTER_LAYER_ID)) {
+    mlMap.setLayoutProperty(ML_3DPN_CLUSTER_LAYER_ID, 'visibility', clusterVis)
+    try { mlMap.moveLayer(ML_3DPN_CLUSTER_LAYER_ID) } catch (e) {}
+  }
+  if (mlMap.getLayer(ML_3DPN_CLUSTER_COUNT_LAYER_ID)) {
+    mlMap.setLayoutProperty(ML_3DPN_CLUSTER_COUNT_LAYER_ID, 'visibility', clusterVis)
+    try { mlMap.moveLayer(ML_3DPN_CLUSTER_COUNT_LAYER_ID) } catch (e) {}
+  }
+  if (mlMap.getLayer(ML_3DPN_POINT_LAYER_ID)) {
+    mlMap.setLayoutProperty(ML_3DPN_POINT_LAYER_ID, 'visibility', pointVis)
+    try { mlMap.moveLayer(ML_3DPN_POINT_LAYER_ID) } catch (e) {}
+  }
+}
+
+// 2. 控制 MapLibre GeoJSON Layer 顯隱 (3DPN)
 const toggleMaplibreGeoJson = () => {
   if (!realMlMap) {
     console.warn('⚠️ [MapLibre Point] realMlMap 尚未就緒')
     return
   }
-  const layerId = 'custom-3dpn-maplibre-layer'
   enableMaplibreCanvasPointerEvents(realMlMap, 'toggle-maplibre-layer')
 
   if (!maplibreGeoJsonVisible.value) {
     removeMaplibreCard()
   }
 
-  if (realMlMap.getLayer(layerId)) {
-    const visibility = maplibreGeoJsonVisible.value ? 'visible' : 'none'
-    realMlMap.setLayoutProperty(layerId, 'visibility', visibility)
-    try {
-      realMlMap.moveLayer(layerId)
-    } catch (e) {}
-    console.log(`✅ [MapLibre Point] 已設定 ${layerId} visibility = ${visibility}`)
+  const hasAnyLayer = realMlMap.getLayer(ML_3DPN_POINT_LAYER_ID) || realMlMap.getLayer(ML_3DPN_CLUSTER_LAYER_ID)
+  if (hasAnyLayer) {
+    syncMaplibre3dpnLayersVisibility(realMlMap, maplibreGeoJsonVisible.value)
+    console.log(`✅ [MapLibre Point] visibility = ${maplibreGeoJsonVisible.value ? 'visible' : 'none'}（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
   } else {
-    console.warn(`⚠️ [MapLibre Point] 找不到圖層 ${layerId}`)
+    console.warn(`⚠️ [MapLibre Point] 尚未建立 3DPN 圖層`)
   }
 
-  logMaplibrePointDiagnostics('after-toggle', layerId)
+  logMaplibrePointDiagnostics('after-toggle', ML_3DPN_POINT_LAYER_ID)
 }
 
 // 3. 即時調整 Map Label 字體大小
@@ -529,6 +818,10 @@ const updateLabelTextSize = () => {
 // 產生點圖層 Popup HTML，優先顯示常用屬性，其餘欄位亦完整列出
 const buildPointPopupHtml = (props = {}, sourceTag = '') => {
   const priorityKeys = [
+    'id',
+    'type',
+    'lat',
+    'lng',
     'OBJECTID',
     'PedestrianRouteID',
     'AliasNameTC',
@@ -565,7 +858,7 @@ const buildPointPopupHtml = (props = {}, sourceTag = '') => {
     })
     .join('')
 
-  const title = props.AliasNameTC || props.AliasNameEN || props.OBJECTID || '點圖層屬性'
+  const title = props.AliasNameTC || props.AliasNameEN || (props.id !== undefined ? `Stop #${props.id}` : '') || props.OBJECTID || '點圖層屬性'
   const badge = sourceTag ? ` <span style="font-size:11px;font-weight:600;color:#636e72;">[${sourceTag}]</span>` : ''
 
   return `
@@ -580,17 +873,567 @@ const buildPointPopupHtml = (props = {}, sourceTag = '') => {
   `
 }
 
-// 綁定 MapLibre 點圖層原生 mouseenter / mouseleave / click 事件
+// 將 StopIDFull.json 陣列轉為標準 GeoJSON FeatureCollection（shape: [lat, lng] -> coordinates: [lng, lat]）
+const convertStopArrayToGeoJson = (rawArray = []) => {
+  if (!Array.isArray(rawArray)) {
+    return { type: 'FeatureCollection', features: [] }
+  }
+
+  const features = []
+  for (const item of rawArray) {
+    if (!item || !Array.isArray(item.shape) || item.shape.length < 2) continue
+    const lat = Number(item.shape[0])
+    const lng = Number(item.shape[1])
+    if (Number.isNaN(lat) || Number.isNaN(lng)) continue
+
+    features.push({
+      type: 'Feature',
+      geometry: {
+        type: 'Point',
+        coordinates: [lng, lat]
+      },
+      properties: {
+        id: item.id ?? '',
+        type: item.type ?? 'UNKNOWN',
+        lat,
+        lng
+      }
+    })
+  }
+
+  return {
+    type: 'FeatureCollection',
+    features
+  }
+}
+
+// 重新繪製 Leaflet StopIDFull 圖層（依 isAutoClusterEnabled 決定是否聚合）
+const renderStopLeafletClusters = (map = mapInstance) => {
+  if (!map || !stopLeafletClusterGroup || !stopRawGeoJsonData) return
+
+  const L = window.L
+  if (!L) return
+
+  stopLeafletClusterGroup.clearLayers()
+
+  if (!stopLeafletVisible.value) {
+    return
+  }
+
+  if (!leafletSvgRenderer) {
+    leafletSvgRenderer = L.svg({ padding: 0.5 })
+  }
+
+  const clusters = computeLeafletClusters(map, stopRawGeoJsonData, 52, 16, isAutoClusterEnabled.value)
+
+  clusters.forEach(item => {
+    if (item.isCluster) {
+      const radius = item.count >= 60 ? 22 : item.count >= 15 ? 17 : 13
+      const fillColor = item.count >= 60 ? '#00796b' : item.count >= 15 ? '#009688' : '#26a69a'
+
+      const circle = L.circleMarker([item.lat, item.lng], {
+        renderer: leafletSvgRenderer,
+        radius,
+        fillColor,
+        color: '#ffffff',
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.92,
+        interactive: true
+      })
+
+      const labelText = item.count >= 1000 ? `${(item.count / 1000).toFixed(1)}k` : String(item.count)
+      const labelIcon = L.divIcon({
+        className: 'leaflet-stop-cluster-label',
+        html: `<div style="
+          width: ${radius * 2}px;
+          height: ${radius * 2}px;
+          line-height: ${radius * 2}px;
+          text-align: center;
+          color: #ffffff;
+          font-size: 11px;
+          font-weight: 700;
+          pointer-events: none;
+          text-shadow: 0 1px 2px rgba(0,0,0,0.45);
+        ">${labelText}</div>`,
+        iconSize: [radius * 2, radius * 2],
+        iconAnchor: [radius, radius]
+      })
+
+      const labelMarker = L.marker([item.lat, item.lng], {
+        icon: labelIcon,
+        interactive: false
+      })
+
+      circle.on('mouseover', () => {
+        if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
+      })
+      circle.on('mouseout', () => {
+        if (map?.getContainer) map.getContainer().style.cursor = ''
+      })
+      circle.on('click', (e) => {
+        L.DomEvent.stopPropagation(e)
+        const nextZoom = Math.min(20, Number((map.getZoom() + 2).toFixed(1)))
+        map.setView([item.lat, item.lng], nextZoom, { animate: true })
+      })
+
+      stopLeafletClusterGroup.addLayer(circle)
+      stopLeafletClusterGroup.addLayer(labelMarker)
+    } else {
+      const stopType = item.props?.type || ''
+      const fillColor = stopType === 'BUS' ? '#00b894' : '#e17055'
+
+      const marker = L.circleMarker([item.lat, item.lng], {
+        renderer: leafletSvgRenderer,
+        radius: 6,
+        fillColor,
+        color: '#ffffff',
+        weight: 1.5,
+        opacity: 1,
+        fillOpacity: 0.92,
+        interactive: true
+      })
+
+      const popupHtml = buildPointPopupHtml(item.props, 'StopIDFull · Leaflet')
+      marker.bindPopup(popupHtml, { maxWidth: 320 })
+
+      marker.on('mouseover', () => {
+        if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
+      })
+      marker.on('mouseout', () => {
+        if (map?.getContainer) map.getContainer().style.cursor = ''
+      })
+      marker.on('click', (e) => {
+        L.DomEvent.stopPropagation(e)
+        marker.openPopup(e.latlng)
+      })
+
+      stopLeafletClusterGroup.addLayer(marker)
+    }
+  })
+
+  if (map.hasLayer(stopLeafletClusterGroup) && typeof stopLeafletClusterGroup.bringToFront === 'function') {
+    stopLeafletClusterGroup.bringToFront()
+  }
+}
+
+// 統一綁定 Leaflet Cluster 視角更新監聽器（3DPN + StopIDFull）
+const ensureLeafletClusterViewportListeners = (map) => {
+  if (!map || leafletClustersMoveEndHandler) return
+  leafletClustersMoveEndHandler = () => {
+    if (leafletGeoJsonVisible.value) {
+      renderLeaflet3dpnClusters(map)
+    }
+    if (stopLeafletVisible.value) {
+      renderStopLeafletClusters(map)
+    }
+  }
+  map.on('moveend', leafletClustersMoveEndHandler)
+  map.on('zoomend', leafletClustersMoveEndHandler)
+}
+
+// 控制 StopIDFull Leaflet 圖層顯隱
+const toggleStopLeafletLayer = () => {
+  if (!mapInstance || !stopLeafletClusterGroup) {
+    console.warn('⚠️ [StopIDFull Leaflet] 圖層尚未就緒')
+    return
+  }
+
+  if (stopLeafletVisible.value) {
+    if (!mapInstance.hasLayer(stopLeafletClusterGroup)) {
+      stopLeafletClusterGroup.addTo(mapInstance)
+    }
+    renderStopLeafletClusters(mapInstance)
+    console.log(`✅ [StopIDFull Leaflet] 已開啟車站圖層（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
+  } else {
+    stopLeafletClusterGroup.clearLayers()
+    if (mapInstance.hasLayer(stopLeafletClusterGroup)) {
+      mapInstance.removeLayer(stopLeafletClusterGroup)
+    }
+    console.log('ℹ️ [StopIDFull Leaflet] 已關閉車站圖層')
+  }
+}
+
+// 同步 StopIDFull MapLibre 單點與 Cluster 圖層順序、filter 及顯隱
+const syncStopMaplibreLayersVisibility = (mlMap, visible) => {
+  if (!mlMap) return
+  const pointVis = visible ? 'visible' : 'none'
+  const clusterVis = visible && isAutoClusterEnabled.value ? 'visible' : 'none'
+
+  if (mlMap.getLayer(ML_STOP_POINT_LAYER_ID)) {
+    try {
+      mlMap.setFilter(
+        ML_STOP_POINT_LAYER_ID,
+        isAutoClusterEnabled.value ? ['!', ['has', 'point_count']] : ['all']
+      )
+    } catch (e) {}
+  }
+
+  if (mlMap.getLayer(ML_STOP_CLUSTER_LAYER_ID)) {
+    mlMap.setLayoutProperty(ML_STOP_CLUSTER_LAYER_ID, 'visibility', clusterVis)
+    try { mlMap.moveLayer(ML_STOP_CLUSTER_LAYER_ID) } catch (e) {}
+  }
+  if (mlMap.getLayer(ML_STOP_CLUSTER_COUNT_LAYER_ID)) {
+    mlMap.setLayoutProperty(ML_STOP_CLUSTER_COUNT_LAYER_ID, 'visibility', clusterVis)
+    try { mlMap.moveLayer(ML_STOP_CLUSTER_COUNT_LAYER_ID) } catch (e) {}
+  }
+  if (mlMap.getLayer(ML_STOP_POINT_LAYER_ID)) {
+    mlMap.setLayoutProperty(ML_STOP_POINT_LAYER_ID, 'visibility', pointVis)
+    try { mlMap.moveLayer(ML_STOP_POINT_LAYER_ID) } catch (e) {}
+  }
+}
+
+// 切換 Auto Clustering 開關（apply auto clustering / disable auto clustering）
+const toggleAutoClustering = () => {
+  isAutoClusterEnabled.value = !isAutoClusterEnabled.value
+  const modeLabel = isAutoClusterEnabled.value ? 'ON (Apply Auto Clustering)' : 'OFF (Disable Auto Clustering)'
+  console.log(`🎛️ [Auto Clustering] 已切換為 ${modeLabel}`)
+
+  if (!isAutoClusterEnabled.value) {
+    removeMaplibreCard()
+  }
+
+  if (realMlMap) {
+    syncMaplibre3dpnLayersVisibility(realMlMap, maplibreGeoJsonVisible.value)
+    syncStopMaplibreLayersVisibility(realMlMap, stopMaplibreVisible.value)
+  }
+
+  if (mapInstance) {
+    if (leafletGeoJsonVisible.value) {
+      renderLeaflet3dpnClusters(mapInstance)
+    }
+    if (stopLeafletVisible.value) {
+      renderStopLeafletClusters(mapInstance)
+    }
+  }
+}
+
+// 控制 StopIDFull MapLibre 圖層顯隱
+const toggleStopMaplibreLayer = () => {
+  if (!realMlMap) {
+    console.warn('⚠️ [StopIDFull MapLibre] realMlMap 尚未就緒')
+    return
+  }
+  enableMaplibreCanvasPointerEvents(realMlMap, 'toggle-stop-maplibre')
+
+  if (!stopMaplibreVisible.value) {
+    removeMaplibreCard()
+  }
+
+  const hasLayer = realMlMap.getLayer(ML_STOP_POINT_LAYER_ID) || realMlMap.getLayer(ML_STOP_CLUSTER_LAYER_ID)
+  if (hasLayer) {
+    syncStopMaplibreLayersVisibility(realMlMap, stopMaplibreVisible.value)
+    console.log(`✅ [StopIDFull MapLibre] visibility = ${stopMaplibreVisible.value ? 'visible' : 'none'}（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
+  } else {
+    console.warn('⚠️ [StopIDFull MapLibre] 尚未建立 StopIDFull MapLibre 圖層')
+  }
+}
+
+// 綁定 StopIDFull MapLibre 單點與 Cluster 點擊事件
+const bindStopMaplibreEvents = (map, mlMap) => {
+  if (!map || !mlMap || mlMap._stopClickBound) return
+  mlMap._stopClickBound = true
+
+  mlMap.on('mouseenter', ML_STOP_CLUSTER_LAYER_ID, () => {
+    try { mlMap.getCanvas().style.cursor = 'pointer' } catch (e) {}
+    if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
+  })
+
+  mlMap.on('mouseleave', ML_STOP_CLUSTER_LAYER_ID, () => {
+    try { mlMap.getCanvas().style.cursor = '' } catch (e) {}
+    if (map?.getContainer) map.getContainer().style.cursor = ''
+  })
+
+  mlMap.on('click', ML_STOP_CLUSTER_LAYER_ID, (e) => {
+    if (!stopMaplibreVisible.value || !isAutoClusterEnabled.value) return
+    const features = mlMap.queryRenderedFeatures(e.point, { layers: [ML_STOP_CLUSTER_LAYER_ID] })
+    const clusterFeature = features?.[0]
+    if (!clusterFeature) return
+
+    const clusterId = clusterFeature.properties?.cluster_id
+    const coords = clusterFeature.geometry?.coordinates
+    const source = mlMap.getSource(ML_STOP_SOURCE_ID)
+    removeMaplibreCard()
+
+    if (source && typeof source.getClusterExpansionZoom === 'function' && clusterId !== undefined) {
+      source.getClusterExpansionZoom(clusterId, (err, zoom) => {
+        if (err) return
+        const targetZoom = Math.min(20, typeof zoom === 'number' ? zoom : mlMap.getZoom() + 2)
+        mlMap.easeTo({
+          center: Array.isArray(coords) ? coords : [e.lngLat.lng, e.lngLat.lat],
+          zoom: targetZoom,
+          duration: 350
+        })
+      })
+    } else if (Array.isArray(coords)) {
+      mlMap.easeTo({
+        center: coords,
+        zoom: Math.min(20, mlMap.getZoom() + 2),
+        duration: 350
+      })
+    }
+  })
+
+  mlMap.on('mouseenter', ML_STOP_POINT_LAYER_ID, () => {
+    try { mlMap.getCanvas().style.cursor = 'pointer' } catch (e) {}
+    if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
+  })
+
+  mlMap.on('mouseleave', ML_STOP_POINT_LAYER_ID, () => {
+    try { mlMap.getCanvas().style.cursor = '' } catch (e) {}
+    if (map?.getContainer) map.getContainer().style.cursor = ''
+  })
+
+  mlMap.on('click', ML_STOP_POINT_LAYER_ID, (e) => {
+    if (!stopMaplibreVisible.value) return
+
+    let feature = (e.features && e.features[0]) || null
+    if (!feature && e.point) {
+      const hits = mlMap.queryRenderedFeatures(e.point, { layers: [ML_STOP_POINT_LAYER_ID] })
+      feature = (hits && hits[0]) || null
+    }
+    if (!feature) return
+
+    const props = feature.properties || {}
+    const coords = feature.geometry?.coordinates
+    const mlLngLat =
+      Array.isArray(coords) && coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number'
+        ? [coords[0], coords[1]]
+        : e.lngLat
+          ? [e.lngLat.lng, e.lngLat.lat]
+          : null
+
+    if (!mlLngLat) return
+
+    try {
+      if (typeof mlMap.easeTo === 'function') {
+        mlMap.easeTo({ center: mlLngLat, duration: 250 })
+      }
+    } catch (err) {}
+
+    showMaplibreNativeCard(mlMap, mlLngLat, props, 'StopIDFull · MapLibre')
+    setTimeout(() => updateMaplibreCardPosition(mlMap), 280)
+  })
+}
+
+// 載入 public/StopIDFull.json 並建立 Leaflet 圖層 + MapLibre 圖層
+const initStopIdFullLayers = async (map, mlMap) => {
+  try {
+    const L = window.L
+    if (!stopRawGeoJsonData) {
+      const basePath = import.meta.env.BASE_URL || '/'
+      const res = await fetch(`${basePath}StopIDFull.json`)
+      const rawData = await res.json()
+      stopRawGeoJsonData = convertStopArrayToGeoJson(rawData)
+    }
+
+    if (!stopLeafletClusterGroup) {
+      stopLeafletClusterGroup = L.layerGroup()
+    }
+
+    ensureLeafletClusterViewportListeners(map)
+
+    if (stopLeafletVisible.value) {
+      if (!map.hasLayer(stopLeafletClusterGroup)) {
+        stopLeafletClusterGroup.addTo(map)
+      }
+      renderStopLeafletClusters(map)
+    }
+
+    if (!mlMap) return
+
+    const initialPointVis = stopMaplibreVisible.value ? 'visible' : 'none'
+    const initialClusterVis = stopMaplibreVisible.value && isAutoClusterEnabled.value ? 'visible' : 'none'
+
+    if (mlMap.getSource(ML_STOP_SOURCE_ID)) {
+      mlMap.getSource(ML_STOP_SOURCE_ID).setData(stopRawGeoJsonData)
+    } else {
+      mlMap.addSource(ML_STOP_SOURCE_ID, {
+        type: 'geojson',
+        data: stopRawGeoJsonData,
+        cluster: true,
+        clusterMaxZoom: 16,
+        clusterRadius: 48
+      })
+    }
+
+    if (!mlMap.getLayer(ML_STOP_CLUSTER_LAYER_ID)) {
+      mlMap.addLayer({
+        id: ML_STOP_CLUSTER_LAYER_ID,
+        type: 'circle',
+        source: ML_STOP_SOURCE_ID,
+        filter: ['has', 'point_count'],
+        minzoom: 0,
+        maxzoom: 24,
+        layout: {
+          visibility: initialClusterVis
+        },
+        paint: {
+          'circle-color': [
+            'step',
+            ['get', 'point_count'],
+            '#55efc4',
+            15,
+            '#00b894',
+            60,
+            '#00896f'
+          ],
+          'circle-radius': [
+            'step',
+            ['get', 'point_count'],
+            15,
+            15,
+            21,
+            60,
+            27
+          ],
+          'circle-stroke-width': 2.5,
+          'circle-stroke-color': '#ffffff',
+          'circle-opacity': 0.92
+        }
+      })
+    }
+
+    if (!mlMap.getLayer(ML_STOP_CLUSTER_COUNT_LAYER_ID)) {
+      mlMap.addLayer({
+        id: ML_STOP_CLUSTER_COUNT_LAYER_ID,
+        type: 'symbol',
+        source: ML_STOP_SOURCE_ID,
+        filter: ['has', 'point_count'],
+        minzoom: 0,
+        maxzoom: 24,
+        layout: {
+          visibility: initialClusterVis,
+          'text-field': ['get', 'point_count_abbreviated'],
+          'text-font': ['Noto Sans Bold'],
+          'text-size': 12,
+          'text-allow-overlap': true,
+          'text-ignore-placement': true
+        },
+        paint: {
+          'text-color': '#ffffff'
+        }
+      })
+    }
+
+    if (!mlMap.getLayer(ML_STOP_POINT_LAYER_ID)) {
+      mlMap.addLayer({
+        id: ML_STOP_POINT_LAYER_ID,
+        type: 'circle',
+        source: ML_STOP_SOURCE_ID,
+        filter: isAutoClusterEnabled.value ? ['!', ['has', 'point_count']] : ['all'],
+        minzoom: 0,
+        maxzoom: 24,
+        layout: {
+          visibility: initialPointVis
+        },
+        paint: {
+          'circle-radius': 6,
+          'circle-color': [
+            'match',
+            ['get', 'type'],
+            'BUS', '#00b894',
+            '#e17055'
+          ],
+          'circle-stroke-width': 2,
+          'circle-stroke-color': '#ffffff'
+        }
+      })
+    }
+
+    syncStopMaplibreLayersVisibility(mlMap, stopMaplibreVisible.value)
+    bindStopMaplibreEvents(map, mlMap)
+
+    console.log(`✨ [StopIDFull] 成功載入 ${stopRawGeoJsonData.features.length} 個車站（Leaflet + MapLibre 皆已就緒）！`)
+  } catch (err) {
+    console.error('❌ [StopIDFull] 載入 StopIDFull.json 失敗:', err)
+  }
+}
+
+// 綁定 MapLibre 單點與 Cluster 原生互動事件 (3DPN)
 const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
   if (!map || !mlMap || !layerId) return
   enableMaplibreCanvasPointerEvents(mlMap, 'bind-click')
 
   if (mlMap._3dpnClickBound) {
-    console.log('ℹ️ [MapLibre Point] click 事件已綁定，略過重複綁定')
+    console.log('ℹ️ [MapLibre Point + Cluster] click 事件已綁定，略過重複綁定')
     return
   }
   mlMap._3dpnClickBound = true
 
+  // Cluster 圓圈 hover 與點擊放大展開
+  mlMap.on('mouseenter', ML_3DPN_CLUSTER_LAYER_ID, (e) => {
+    const clusterProps = e.features?.[0]?.properties || {}
+    console.log('🖱️ [MapLibre Cluster] mouseenter:', {
+      cluster_id: clusterProps.cluster_id,
+      point_count: clusterProps.point_count
+    })
+    try {
+      mlMap.getCanvas().style.cursor = 'pointer'
+    } catch (err) {}
+    if (map?.getContainer) {
+      map.getContainer().style.cursor = 'pointer'
+    }
+  })
+
+  mlMap.on('mouseleave', ML_3DPN_CLUSTER_LAYER_ID, () => {
+    try {
+      mlMap.getCanvas().style.cursor = ''
+    } catch (err) {}
+    if (map?.getContainer) {
+      map.getContainer().style.cursor = ''
+    }
+  })
+
+  mlMap.on('click', ML_3DPN_CLUSTER_LAYER_ID, (e) => {
+    if (!maplibreGeoJsonVisible.value || !isAutoClusterEnabled.value) {
+      console.log('ℹ️ [MapLibre Cluster] 點圖層未勾選或 Auto Cluster 已關閉，略過 cluster click')
+      return
+    }
+
+    const features = mlMap.queryRenderedFeatures(e.point, {
+      layers: [ML_3DPN_CLUSTER_LAYER_ID]
+    })
+    const clusterFeature = features?.[0]
+    if (!clusterFeature) return
+
+    const clusterId = clusterFeature.properties?.cluster_id
+    const pointCount = clusterFeature.properties?.point_count
+    const coords = clusterFeature.geometry?.coordinates
+    const source = mlMap.getSource(ML_3DPN_SOURCE_ID)
+
+    console.log('🔍 [MapLibre Cluster] onclick 觸發:', {
+      clusterId,
+      pointCount,
+      coordinates: coords
+    })
+
+    removeMaplibreCard()
+
+    if (source && typeof source.getClusterExpansionZoom === 'function' && clusterId !== undefined) {
+      source.getClusterExpansionZoom(clusterId, (err, zoom) => {
+        if (err) {
+          console.warn('⚠️ [MapLibre Cluster] 取得 expansion zoom 失敗:', err)
+          return
+        }
+        const targetZoom = Math.min(20, typeof zoom === 'number' ? zoom : mlMap.getZoom() + 2)
+        console.log('🔎 [MapLibre Cluster] 放大至 Zoom:', targetZoom)
+        mlMap.easeTo({
+          center: Array.isArray(coords) ? coords : [e.lngLat.lng, e.lngLat.lat],
+          zoom: targetZoom,
+          duration: 350
+        })
+      })
+    } else if (Array.isArray(coords)) {
+      mlMap.easeTo({
+        center: coords,
+        zoom: Math.min(20, mlMap.getZoom() + 2),
+        duration: 350
+      })
+    }
+  })
+
+  // 單點 hover 與點擊彈出屬性卡片
   mlMap.on('mouseenter', layerId, (e) => {
     console.log('🖱️ [MapLibre Point] mouseenter:', {
       OBJECTID: e.features?.[0]?.properties?.OBJECTID,
@@ -655,108 +1498,120 @@ const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
       }
     } catch (err) {}
 
-    showMaplibreNativeCard(mlMap, mlLngLat, props)
+    showMaplibreNativeCard(mlMap, mlLngLat, props, 'MapLibre')
     setTimeout(() => updateMaplibreCardPosition(mlMap), 280)
   })
 
-  console.log(`✅ [MapLibre Point] 已成功綁定原生 onclick 至 ${layerId}`)
+  console.log(`✅ [MapLibre Point + Cluster] 已成功綁定原生互動至 ${ML_3DPN_CLUSTER_LAYER_ID} 與 ${layerId}`)
 }
 
 // 載入並初始化自訂 Leaflet GeoJSON 資料 (3DPN) 與 MapLibre 點圖層
 const initCustomGeoJsonLayers = async (map, mlMap) => {
   try {
-    const basePath = import.meta.env.BASE_URL || '/'
-    const res = await fetch(`${basePath}3DPN_midpt_WGS84.geojson`)
-    const geoJsonData = await res.json()
-
     const L = window.L
-    if (!leafletSvgRenderer) {
-      leafletSvgRenderer = L.svg({ padding: 0.5 })
+    if (!leaflet3dpnRawGeoJson) {
+      const basePath = import.meta.env.BASE_URL || '/'
+      const res = await fetch(`${basePath}3DPN_midpt_WGS84.geojson`)
+      leaflet3dpnRawGeoJson = await res.json()
     }
 
-    if (leafletGeoJsonLayer && map.hasLayer(leafletGeoJsonLayer)) {
-      map.removeLayer(leafletGeoJsonLayer)
+    if (!leaflet3dpnClusterGroup) {
+      leaflet3dpnClusterGroup = L.layerGroup()
     }
 
-    leafletGeoJsonLayer = L.geoJSON(geoJsonData, {
-      pointToLayer: (feature, latlng) => {
-        return L.circleMarker(latlng, {
-          renderer: leafletSvgRenderer,
-          radius: 7,
-          fillColor: '#ff7675',
-          color: '#ffffff',
-          weight: 2,
-          opacity: 1,
-          fillOpacity: 0.95,
-          interactive: true
-        })
-      },
-      onEachFeature: (feature, layer) => {
-        const props = feature.properties || {}
-        const popupHtml = buildPointPopupHtml(props, 'Leaflet')
-
-        layer.bindPopup(popupHtml, { maxWidth: 320 })
-
-        layer.on('mouseover', (e) => {
-          console.log('🖱️ [Leaflet Point] mouseover:', {
-            OBJECTID: props.OBJECTID,
-            AliasNameTC: props.AliasNameTC,
-            latlng: e.latlng
-          })
-          if (map?.getContainer) {
-            map.getContainer().style.cursor = 'pointer'
-          }
-        })
-
-        layer.on('mouseout', () => {
-          if (map?.getContainer) {
-            map.getContainer().style.cursor = ''
-          }
-        })
-
-        layer.on('click', (e) => {
-          console.log('🎯 [Leaflet Point] onclick 觸發:', {
-            OBJECTID: props.OBJECTID,
-            PedestrianRouteID: props.PedestrianRouteID,
-            AliasNameTC: props.AliasNameTC,
-            AliasNameEN: props.AliasNameEN,
-            StreetNameTC: props.StreetNameTC,
-            latlng: e.latlng
-          })
-          L.DomEvent.stopPropagation(e)
-          layer.openPopup(e.latlng)
-        })
-      }
-    })
+    ensureLeafletClusterViewportListeners(map)
 
     if (leafletGeoJsonVisible.value) {
-      leafletGeoJsonLayer.addTo(map)
-      if (typeof leafletGeoJsonLayer.bringToFront === 'function') {
-        leafletGeoJsonLayer.bringToFront()
+      if (!map.hasLayer(leaflet3dpnClusterGroup)) {
+        leaflet3dpnClusterGroup.addTo(map)
       }
+      renderLeaflet3dpnClusters(map)
     }
 
-    const sourceId = 'custom-3dpn-source'
-    const layerId = 'custom-3dpn-maplibre-layer'
+    const initialPointVis = maplibreGeoJsonVisible.value ? 'visible' : 'none'
+    const initialClusterVis = maplibreGeoJsonVisible.value && isAutoClusterEnabled.value ? 'visible' : 'none'
 
-    if (mlMap.getSource(sourceId)) {
-      mlMap.getSource(sourceId).setData(geoJsonData)
+    if (mlMap.getSource(ML_3DPN_SOURCE_ID)) {
+      mlMap.getSource(ML_3DPN_SOURCE_ID).setData(leaflet3dpnRawGeoJson)
     } else {
-      mlMap.addSource(sourceId, {
+      mlMap.addSource(ML_3DPN_SOURCE_ID, {
         type: 'geojson',
-        data: geoJsonData
+        data: leaflet3dpnRawGeoJson,
+        cluster: true,
+        clusterMaxZoom: 16,
+        clusterRadius: 48
       })
     }
 
-    if (!mlMap.getLayer(layerId)) {
+    if (!mlMap.getLayer(ML_3DPN_CLUSTER_LAYER_ID)) {
       mlMap.addLayer({
-        id: layerId,
+        id: ML_3DPN_CLUSTER_LAYER_ID,
         type: 'circle',
-        source: sourceId,
+        source: ML_3DPN_SOURCE_ID,
+        filter: ['has', 'point_count'],
         minzoom: 0,
         maxzoom: 24,
         layout: {
-          visibility: maplibreGeoJsonVisible.value ? 'visible' : 'none'
+          visibility: initialClusterVis
+        },
+        paint: {
+          'circle-color': [
+            'step',
+            ['get', 'point_count'],
+            '#74b9ff',
+            10,
+            '#0984e3',
+            50,
+            '#0056b3'
+          ],
+          'circle-radius': [
+            'step',
+            ['get', 'point_count'],
+            15,
+            10,
+            21,
+            50,
+            27
+          ],
+          'circle-stroke-width': 2.5,
+          'circle-stroke-color': '#ffffff',
+          'circle-opacity': 0.92
+        }
+      })
+    }
+
+    if (!mlMap.getLayer(ML_3DPN_CLUSTER_COUNT_LAYER_ID)) {
+      mlMap.addLayer({
+        id: ML_3DPN_CLUSTER_COUNT_LAYER_ID,
+        type: 'symbol',
+        source: ML_3DPN_SOURCE_ID,
+        filter: ['has', 'point_count'],
+        minzoom: 0,
+        maxzoom: 24,
+        layout: {
+          visibility: initialClusterVis,
+          'text-field': ['get', 'point_count_abbreviated'],
+          'text-font': ['Noto Sans Bold'],
+          'text-size': 12,
+          'text-allow-overlap': true,
+          'text-ignore-placement': true
+        },
+        paint: {
+          'text-color': '#ffffff'
+        }
+      })
+    }
+
+    if (!mlMap.getLayer(ML_3DPN_POINT_LAYER_ID)) {
+      mlMap.addLayer({
+        id: ML_3DPN_POINT_LAYER_ID,
+        type: 'circle',
+        source: ML_3DPN_SOURCE_ID,
+        filter: isAutoClusterEnabled.value ? ['!', ['has', 'point_count']] : ['all'],
+        minzoom: 0,
+        maxzoom: 24,
+        layout: {
+          visibility: initialPointVis
         },
         paint: {
           'circle-radius': 6,
@@ -767,12 +1622,12 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
       })
     }
 
-    mlMap.moveLayer(layerId)
-    bindMaplibrePointLayerClick(map, mlMap, layerId)
+    syncMaplibre3dpnLayersVisibility(mlMap, maplibreGeoJsonVisible.value)
+    bindMaplibrePointLayerClick(map, mlMap, ML_3DPN_POINT_LAYER_ID)
 
-    console.log('✨ [GeoJson] 成功載入 3DPN 點圖層（Leaflet + MapLibre onclick 皆已就緒）！')
+    console.log('✨ [GeoJson + Auto Cluster] 成功載入 Leaflet + MapLibre 3DPN 點圖層！')
     logLeafletPointDiagnostics('init-complete')
-    logMaplibrePointDiagnostics('init-complete', layerId)
+    logMaplibrePointDiagnostics('init-complete', ML_3DPN_POINT_LAYER_ID)
   } catch (err) {
     console.error('❌ [GeoJson] 載入失敗:', err)
   }
@@ -977,6 +1832,7 @@ const captureMapInstance = (layer) => {
       realMlMap = instance
       if (isNewInstance) {
         realMlMap._3dpnClickBound = false
+        realMlMap._stopClickBound = false
       }
       window.mlMap = realMlMap
 
@@ -1010,6 +1866,7 @@ const captureMapInstance = (layer) => {
       }
 
       initCustomGeoJsonLayers(mapInstance, realMlMap)
+      initStopIdFullLayers(mapInstance, realMlMap)
       initTrafficSpeedGeoJson(realMlMap)
       initNsrGeoJsonLayer(mapInstance, realMlMap)
 
@@ -1311,7 +2168,7 @@ onMounted(async () => {
                      .replace(/CyansHeiHK%20Regular/g, 'Noto%20Sans%20Regular')
                      .replace(/CyansHeiHK Regular/g, 'Noto Sans Regular')
                      .replace(/Arial%20Regular/g, 'Noto%20Sans%20Regular')
-                     .replace(/Arial Regular/g, 'Noto%20Sans%20Regular')
+                     .replace(/Arial Regular/g, 'Noto Sans%20Regular')
                      .replace(/Arial%20Bold/g, 'Noto%20Sans%20Bold')
                      .replace(/Arial Bold/g, 'Noto%20Sans%20Bold')
                      .replace(/Arial/g, 'Noto%20Sans%20Regular')
@@ -1558,7 +2415,8 @@ onUnmounted(() => {
   font-size: 11px;
 }
 
-.gyro-btn {
+.gyro-btn,
+.cluster-toggle-btn {
   background: #f1f2f6;
   border: 1px solid #ced6e0;
   border-radius: 4px;
@@ -1571,6 +2429,13 @@ onUnmounted(() => {
 .gyro-btn.active {
   background: #2ed573;
   border-color: #2ed573;
+  color: #fff;
+  font-weight: bold;
+}
+
+.cluster-toggle-btn.active {
+  background: #0984e3;
+  border-color: #0984e3;
   color: #fff;
   font-weight: bold;
 }
