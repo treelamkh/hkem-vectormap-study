@@ -283,6 +283,54 @@ const getStopTypeIds = (typeKey) => {
   }
 }
 
+// 點擊 MapLibre cluster 後，透過 Leaflet 主視角推至會令該 cluster 拆開／重組的下一個 zoom level
+const zoomToExpandCluster = (mlMap, sourceId, clusterId, coords, fallbackLngLat) => {
+  if (!mlMap) return
+  const center =
+    Array.isArray(coords) && coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number'
+      ? coords
+      : fallbackLngLat
+        ? [fallbackLngLat.lng, fallbackLngLat.lat]
+        : null
+  if (!center) return
+
+  const [lng, lat] = center
+  const currentZ = Number(mapInstance ? mapInstance.getZoom() : mlMap.getZoom())
+  const src = mlMap.getSource(sourceId)
+
+  const performZoom = (targetZ) => {
+    const nextZoom = Math.min(20, Math.max(Number((currentZ + 1.2).toFixed(2)), Number(targetZ)))
+    console.log('🔎 [Cluster Expand] 透過 Leaflet 推至下一個會令 cluster 變動嘅 zoom:', {
+      sourceId,
+      clusterId,
+      fromZoom: Number(currentZ.toFixed(2)),
+      toZoom: nextZoom
+    })
+
+    if (mapInstance && typeof mapInstance.setView === 'function') {
+      mapInstance.setView([lat, lng], nextZoom, { animate: true })
+    } else {
+      mlMap.easeTo({
+        center: [lng, lat],
+        zoom: nextZoom,
+        duration: 350
+      })
+    }
+  }
+
+  if (src && typeof src.getClusterExpansionZoom === 'function' && clusterId !== undefined && clusterId !== null) {
+    src.getClusterExpansionZoom(clusterId, (err, expZoom) => {
+      if (!err && typeof expZoom === 'number') {
+        performZoom(expZoom + 1)
+      } else {
+        performZoom(currentZ + 2)
+      }
+    })
+  } else {
+    performZoom(currentZ + 2)
+  }
+}
+
 // 用 Canvas 動態繪製柔和色彩圓形波波＋置中數字（供 GMB cluster 右上角使用）
 const createGmbCountBadgeImage = (countVal) => {
   const size = 64
@@ -813,7 +861,7 @@ const renderLeaflet3dpnSupercluster = (map = mapInstance) => {
       circle.on('click', (e) => {
         L.DomEvent.stopPropagation(e)
         const expansionZoom = leaflet3dpnSuperclusterIndex.getClusterExpansionZoom(clusterId)
-        const targetZoom = Math.min(20, Math.max(Number((map.getZoom() + 1.5).toFixed(1)), expansionZoom))
+        const targetZoom = Math.min(20, Math.max(Number((map.getZoom() + 1.5).toFixed(1)), expansionZoom + 1))
         console.log('🔍 [Leaflet 3DPN Supercluster] 點擊放大:', { clusterId, count, expansionZoom, targetZoom })
         map.setView([lat, lng], targetZoom, { animate: true })
       })
@@ -1377,7 +1425,7 @@ const renderStopSuperclusterLeaflet = (map = mapInstance) => {
       circle.on('click', (e) => {
         L.DomEvent.stopPropagation(e)
         const expansionZoom = stopSuperclusterIndex.getClusterExpansionZoom(clusterId)
-        const targetZoom = Math.min(20, Math.max(Number((map.getZoom() + 1.5).toFixed(1)), expansionZoom))
+        const targetZoom = Math.min(20, Math.max(Number((map.getZoom() + 1.5).toFixed(1)), expansionZoom + 1))
         console.log('🔍 [StopIDFull Supercluster] 點擊放大:', { clusterId, count, expansionZoom, targetZoom })
         map.setView([lat, lng], targetZoom, { animate: true })
       })
@@ -1788,19 +1836,8 @@ const initStopMaplibreByType = (map, mlMap, geoJsonData) => {
 
           const clusterId = hit.properties?.cluster_id
           const coords = hit.geometry?.coordinates
-          const src = mlMap.getSource(sourceId)
           removeMaplibreCard()
-
-          if (src && typeof src.getClusterExpansionZoom === 'function' && clusterId !== undefined) {
-            src.getClusterExpansionZoom(clusterId, (err, zoom) => {
-              const targetZoom = Math.min(20, !err && typeof zoom === 'number' ? zoom : mlMap.getZoom() + 2)
-              if (Array.isArray(coords)) {
-                mlMap.easeTo({ center: coords, zoom: targetZoom, duration: 350 })
-              }
-            })
-          } else if (Array.isArray(coords)) {
-            mlMap.easeTo({ center: coords, zoom: Math.min(20, mlMap.getZoom() + 2), duration: 350 })
-          }
+          zoomToExpandCluster(mlMap, sourceId, clusterId, coords, e.lngLat)
         })
       })
 
@@ -1928,7 +1965,6 @@ const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
     const clusterId = clusterFeature.properties?.cluster_id
     const pointCount = clusterFeature.properties?.point_count
     const coords = clusterFeature.geometry?.coordinates
-    const source = mlMap.getSource(ML_3DPN_SOURCE_ID)
 
     console.log('🔍 [MapLibre Cluster] onclick 觸發:', {
       clusterId,
@@ -1937,28 +1973,7 @@ const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
     })
 
     removeMaplibreCard()
-
-    if (source && typeof source.getClusterExpansionZoom === 'function' && clusterId !== undefined) {
-      source.getClusterExpansionZoom(clusterId, (err, zoom) => {
-        if (err) {
-          console.warn('⚠️ [MapLibre Cluster] 取得 expansion zoom 失敗:', err)
-          return
-        }
-        const targetZoom = Math.min(20, typeof zoom === 'number' ? zoom : mlMap.getZoom() + 2)
-        console.log('🔎 [MapLibre Cluster] 放大至 Zoom:', targetZoom)
-        mlMap.easeTo({
-          center: Array.isArray(coords) ? coords : [e.lngLat.lng, e.lngLat.lat],
-          zoom: targetZoom,
-          duration: 350
-        })
-      })
-    } else if (Array.isArray(coords)) {
-      mlMap.easeTo({
-        center: coords,
-        zoom: Math.min(20, mlMap.getZoom() + 2),
-        duration: 350
-      })
-    }
+    zoomToExpandCluster(mlMap, ML_3DPN_SOURCE_ID, clusterId, coords, e.lngLat)
   })
 
   // 單點 hover 與點擊彈出屬性卡片
@@ -2739,7 +2754,7 @@ onMounted(async () => {
                      .replace(/Arial%20Regular/g, 'Noto%20Sans%20Regular')
                      .replace(/Arial Regular/g, 'Noto Sans Regular')
                      .replace(/Arial%20Bold/g, 'Noto%20Sans%20Bold')
-                     .replace(/Arial Bold/g, 'Noto Sans Bold')
+                     .replace(/Arial Bold/g, 'Noto%20Sans%20Bold')
                      .replace(/Arial/g, 'Noto%20Sans%20Regular')
     }
     return { url: reqUrl }
