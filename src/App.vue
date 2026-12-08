@@ -112,7 +112,7 @@
             <input
               type="text"
               v-model="searchKeyword"
-              placeholder="🔍 快速搜尋 Layer Name..."
+              placeholder="🔍 快速搜尋圖層..."
               class="search-input"
             />
           </div>
@@ -122,12 +122,54 @@
       <template v-if="!isPanelMinimized">
         <hr />
 
-        <!-- 動態按 Zoom Level 分類的圖層控制清單 -->
+        <!-- 已關閉 / Uncheck / Disable 圖層清單 -->
+        <div class="disabled-layers-section" v-if="filteredDisabledLayers.length > 0">
+          <div class="zoom-group-header disabled-group-header">
+            <span class="zoom-group-title">
+              🚫 已關閉 / Uncheck 圖層 ({{ filteredDisabledLayers.length }} 個)
+            </span>
+            <button class="toggle-btn" @click="isDisabledGroupCollapsed = !isDisabledGroupCollapsed">
+              {{ isDisabledGroupCollapsed ? '展開 +' : '收起 -' }}
+            </button>
+          </div>
+
+          <div class="zoom-content" v-show="!isDisabledGroupCollapsed">
+            <div v-for="layer in filteredDisabledLayers" :key="`off-${layer.id}`" class="layer-item-row">
+              <div class="layer-info">
+                <input
+                  type="checkbox"
+                  :checked="false"
+                  @change="restoreDisabledLayer(layer)"
+                  title="重新開啟並放返原本 Zoom 組別"
+                />
+                <span class="layer-name disabled-layer-name" :title="layer.id">
+                  {{ layer.id }} <small>(z>={{ layer.minzoom }})</small>
+                </span>
+              </div>
+              <div class="layer-controls">
+                <button
+                  type="button"
+                  class="restore-btn"
+                  @click="restoreDisabledLayer(layer)"
+                  title="重新開啟"
+                >
+                  開啟
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 動態按 Zoom Level 分類的「當前已 Render」圖層控制清單 -->
         <div class="layer-groups-container">
+          <div v-if="Object.keys(filteredLayersByZoom).length === 0" class="empty-layer-hint">
+            目前畫面未偵測到已渲染的圖層，請移動或縮放地圖。
+          </div>
+
           <div v-for="(layers, zoomLevel) in filteredLayersByZoom" :key="zoomLevel" class="zoom-group-box">
             <div class="zoom-group-header">
               <span class="zoom-group-title">
-                Zoom Level: >= {{ zoomLevel }} (共 {{ layers.length }} 個圖層)
+                Zoom Level: >= {{ zoomLevel }} (已 Render {{ layers.length }} 個圖層)
               </span>
               <button class="toggle-btn" @click="toggleGroupCollapse(zoomLevel)">
                 {{ collapsedGroups[zoomLevel] ? '展開 +' : '收起 -' }}
@@ -152,6 +194,19 @@
                   <input type="range" min="1" max="20" step="0.5" v-model.number="layer.width" @input="updateLayerWidth(layer)" title="調整粗幼" />
                   <span class="width-val">{{ layer.width }}px</span>
                 </div>
+
+                <!-- 高亮 / 取消高亮按鈕 -->
+                <div class="layer-controls">
+                  <button
+                    type="button"
+                    class="highlight-btn"
+                    :class="{ active: !!layer.highlighted }"
+                    @click="toggleLayerHighlight(layer)"
+                    :title="layer.highlighted ? '取消高亮並還原圖層設定' : '高亮該圖層並 Pan 去其中一個 Feature'"
+                  >
+                    {{ layer.highlighted ? '取消高亮' : '高亮' }}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -168,84 +223,83 @@ import Supercluster from 'supercluster'
 const currentZoom = ref(11)
 const mapContainer = ref(null)
 
-const isDebugModeY = ref(false)       // Checkbox: 是否使用本地 PBF
-const onlineMapType = ref('LandsD')   // Dropdown: 線上地圖選項 ('LandsD' 或 'HKeM')
+const isDebugModeY = ref(false)
+const onlineMapType = ref('LandsD')
 
 const searchKeyword = ref('')
 const isGyroActive = ref(false)
 const isAutoClusterEnabled = ref(true)
 const isPanelMinimized = ref(false)
+const isDisabledGroupCollapsed = ref(false)
 
-// 預設關閉 Leaflet 點圖層 (3DPN) 與 MapLibre 點圖層 (3DPN)
 const leafletGeoJsonVisible = ref(false)
 const leaflet3dpnSuperclusterVisible = ref(false)
 const maplibreGeoJsonVisible = ref(false)
 
-// StopIDFull 獨立三圖層開關（預設關閉）
 const stopLeafletVisible = ref(false)
 const stopSuperclusterVisible = ref(false)
 const stopMaplibreVisible = ref(false)
 
-// TrafficSpeed 獨立圖層開關（預設關閉）
 const trafficSpeedVisible = ref(false)
-
-// NSR 獨立圖層開關（預設關閉）
 const nsrGeoJsonVisible = ref(false)
 
-// 調整大小的響應式變數
 const labelTextSize = ref(12)
-
-// 記錄每個 Zoom 群組的收合狀態 (false 代表展開，true 代表收起)
 const collapsedGroups = reactive({})
 
 let mapInstance = null
 let realMlMap = null
 
-// 儲存三種不同的 MapLibre 圖層實例
 let glLayerLandsD = null
 let glLayerHkem = null
 let glLayerDebug = null
 let currentActiveLayer = null
 
-// Leaflet 3DPN Auto Cluster LayerGroup 與原始 GeoJSON 快取
+// 儲存目前高亮圖層還原快照：Map<layerId, snapshot>
+const highlightedLayerSnapshots = new Map()
+
+// 跨畫面移動／縮放時保存使用者對各 layer 嘅顏色、粗幼、高亮狀態
+const layerUserStates = new Map()
+// 固定每個 zoomLevel 組別內嘅 layer 排序：Map<string | number, string[]>
+const groupLayerOrder = new Map()
+// 追蹤目前處於高亮狀態嘅 layer id，確保 pan 走咗都唔會喺 list 消失或跳位
+const activeHighlightedLayerIds = new Set()
+// 追蹤被使用者 uncheck / off / disable 嘅 layer id
+const disabledLayerIds = new Set()
+
+let renderedRefreshTimer = null
+let viewportSyncBoundMap = null
+
 let leaflet3dpnClusterGroup = null
 let leaflet3dpnRawGeoJson = null
 let leafletSvgRenderer = null
 
-// Leaflet 3DPN Supercluster 實例與 LayerGroup
 let leaflet3dpnSuperclusterIndex = null
 let leaflet3dpnSuperclusterGroup = null
 
-// StopIDFull Leaflet Auto Cluster LayerGroup 與原始資料快取
 let stopLeafletClusterGroup = null
 let stopRawGeoJsonData = null
 let leafletClustersMoveEndHandler = null
 
-// StopIDFull Leaflet Supercluster 實例與 LayerGroup
 let stopSuperclusterIndex = null
 let stopSuperclusterGroup = null
 
-// StopIDFull MapLibre 按 type 建立的清單與事件綁定旗標
 let stopTypeKeys = []
 const stopTypeBoundMlMaps = new WeakSet()
 
-// 儲存透明 Leaflet 互動 Layer 實例
 let nsrInteractiveLayer = null
 
-// MapLibre 原生浮動屬性卡片狀態
 let mlPopupCardEl = null
 let mlPopupLngLat = null
 let mlPopupMoveHandler = null
 
-// 儲存按 Zoom Level 分類的動態圖層清單
 const dynamicLayersByZoom = ref({})
+const disabledLayersList = ref([])
 
 const ML_3DPN_SOURCE_ID = 'custom-3dpn-source'
 const ML_3DPN_POINT_LAYER_ID = 'custom-3dpn-maplibre-layer'
 const ML_3DPN_CLUSTER_LAYER_ID = 'custom-3dpn-cluster-layer'
 const ML_3DPN_CLUSTER_COUNT_LAYER_ID = 'custom-3dpn-cluster-count-layer'
 
-// StopIDFull 各 type 獨立樣式設定（可隨資料中的 type 擴充）
 const STOP_TYPE_STYLES = {
   RS: {
     clusterColors: ['#ff9ff3', '#f368e0', '#c44569'],
@@ -283,7 +337,6 @@ const getStopTypeIds = (typeKey) => {
   }
 }
 
-// 點擊 MapLibre cluster 後，透過 Leaflet 主視角推至會令該 cluster 拆開／重組的下一個 zoom level
 const zoomToExpandCluster = (mlMap, sourceId, clusterId, coords, fallbackLngLat) => {
   if (!mlMap) return
   const center =
@@ -300,13 +353,6 @@ const zoomToExpandCluster = (mlMap, sourceId, clusterId, coords, fallbackLngLat)
 
   const performZoom = (targetZ) => {
     const nextZoom = Math.min(20, Math.max(Number((currentZ + 1.2).toFixed(2)), Number(targetZ)))
-    console.log('🔎 [Cluster Expand] 透過 Leaflet 推至下一個會令 cluster 變動嘅 zoom:', {
-      sourceId,
-      clusterId,
-      fromZoom: Number(currentZ.toFixed(2)),
-      toZoom: nextZoom
-    })
-
     if (mapInstance && typeof mapInstance.setView === 'function') {
       mapInstance.setView([lat, lng], nextZoom, { animate: true })
     } else {
@@ -331,7 +377,6 @@ const zoomToExpandCluster = (mlMap, sourceId, clusterId, coords, fallbackLngLat)
   }
 }
 
-// 用 Canvas 動態繪製柔和色彩圓形波波＋置中數字（供 GMB cluster 右上角使用）
 const createGmbCountBadgeImage = (countVal) => {
   const size = 64
   const canvas = document.createElement('canvas')
@@ -341,8 +386,6 @@ const createGmbCountBadgeImage = (countVal) => {
 
   const num = Number(countVal) || 0
   const label = num >= 1000 ? `${(num / 1000).toFixed(1)}k` : String(num)
-
-  // 柔和低飽和度薄荷青／湖水綠配色，不刺眼且與綠色小巴協調
   const bgColor = num >= 60 ? '#00695c' : num >= 15 ? '#00897b' : '#26a69a'
 
   const cx = size / 2
@@ -360,14 +403,12 @@ const createGmbCountBadgeImage = (countVal) => {
   ctx.fill()
   ctx.restore()
 
-  // 白色外框
   ctx.beginPath()
   ctx.arc(cx, cy, r, 0, Math.PI * 2)
   ctx.lineWidth = 3.5
   ctx.strokeStyle = '#ffffff'
   ctx.stroke()
 
-  // 置中數字
   ctx.fillStyle = '#ffffff'
   ctx.font =
     label.length >= 3
@@ -384,7 +425,6 @@ const createGmbCountBadgeImage = (countVal) => {
   }
 }
 
-// 將顏色標準化為 6 位 #rrggbb hex，避免 <input type="color"> 警告
 const toHexColor = (val, fallback = '#3388ff') => {
   if (typeof val !== 'string') return fallback
   const trimmed = val.trim()
@@ -395,8 +435,7 @@ const toHexColor = (val, fallback = '#3388ff') => {
   return `#${toHex(match[1])}${toHex(match[2])}${toHex(match[3])}`
 }
 
-// 確保 MapLibre canvas 及其父容器可接收原生滑鼠／觸控事件
-const enableMaplibreCanvasPointerEvents = (mlMap, reason = '') => {
+const enableMaplibreCanvasPointerEvents = (mlMap) => {
   if (!mlMap || typeof mlMap.getCanvas !== 'function') return
   try {
     const canvas = mlMap.getCanvas()
@@ -405,74 +444,9 @@ const enableMaplibreCanvasPointerEvents = (mlMap, reason = '') => {
     if (canvas.parentElement) {
       canvas.parentElement.style.pointerEvents = 'auto'
     }
-    console.log(`🖱️ [MapLibre Canvas | ${reason}] pointer-events 已設為 auto`, {
-      canvasPointerEvents: window.getComputedStyle(canvas).pointerEvents,
-      parentPointerEvents: canvas.parentElement ? window.getComputedStyle(canvas.parentElement).pointerEvents : null
-    })
-  } catch (err) {
-    console.warn('⚠️ [MapLibre Canvas] 設定 pointer-events 失敗:', err)
-  }
+  } catch (err) {}
 }
 
-// 自動印出 Leaflet 3DPN Auto Cluster 點圖層診斷資訊
-const logLeafletPointDiagnostics = (reason = '') => {
-  try {
-    const hasMap = !!mapInstance
-    const hasLayer = !!leaflet3dpnClusterGroup
-    const isOnMap = !!(mapInstance && leaflet3dpnClusterGroup && mapInstance.hasLayer(leaflet3dpnClusterGroup))
-    let subLayerCount = 0
-    if (leaflet3dpnClusterGroup && typeof leaflet3dpnClusterGroup.getLayers === 'function') {
-      subLayerCount = leaflet3dpnClusterGroup.getLayers().length
-    }
-
-    const svgInteractive = document.querySelectorAll('.leaflet-overlay-pane svg path.leaflet-interactive').length
-    const canvasInteractive = document.querySelectorAll('.leaflet-overlay-pane canvas.leaflet-interactive').length
-    const overlayPane = document.querySelector('.leaflet-overlay-pane')
-    const overlayStyle = overlayPane ? window.getComputedStyle(overlayPane) : null
-
-    console.log(`🧪 [Leaflet 3DPN Cluster Diag | ${reason}]`, {
-      visibleCheckbox: leafletGeoJsonVisible.value,
-      autoClusterEnabled: isAutoClusterEnabled.value,
-      hasMap,
-      hasLayer,
-      isOnMap,
-      subLayerCount,
-      svgInteractiveCount: svgInteractive,
-      canvasInteractiveCount: canvasInteractive,
-      overlayPointerEvents: overlayStyle?.pointerEvents,
-      overlayZIndex: overlayStyle?.zIndex
-    })
-  } catch (err) {
-    console.warn('⚠️ [Leaflet 3DPN Cluster Diag] 診斷 log 執行失敗:', err)
-  }
-}
-
-// 自動印出 MapLibre 點圖層與 Auto Clustering 診斷資訊
-const logMaplibrePointDiagnostics = (reason = '', layerId = ML_3DPN_POINT_LAYER_ID) => {
-  try {
-    const hasMl = !!realMlMap
-    const hasPointLayer = !!(realMlMap && realMlMap.getLayer(layerId))
-    const hasClusterLayer = !!(realMlMap && realMlMap.getLayer(ML_3DPN_CLUSTER_LAYER_ID))
-    const hasCountLayer = !!(realMlMap && realMlMap.getLayer(ML_3DPN_CLUSTER_COUNT_LAYER_ID))
-    const vis = hasPointLayer ? realMlMap.getLayoutProperty(layerId, 'visibility') : null
-    const canvas = realMlMap?.getCanvas?.()
-    console.log(`🧪 [MapLibre Point Diag | ${reason}]`, {
-      visibleCheckbox: maplibreGeoJsonVisible.value,
-      autoClusterEnabled: isAutoClusterEnabled.value,
-      hasMl,
-      hasPointLayer,
-      hasClusterLayer,
-      hasCountLayer,
-      visibility: vis,
-      clickBound: !!realMlMap?._3dpnClickBound,
-      canvasPointerEvents: canvas ? window.getComputedStyle(canvas).pointerEvents : null
-    })
-  } catch (err) {
-    console.warn('⚠️ [MapLibre Point Diag] 診斷 log 執行失敗:', err)
-  }
-}
-
-// 確保底層有柔和的背景色（避免高速縮放露底時過於刺眼）
 const ensureBackgroundColor = (mlMap, color = '#eef0f2') => {
   if (!mlMap || typeof mlMap.getStyle !== 'function') return
 
@@ -488,9 +462,7 @@ const ensureBackgroundColor = (mlMap, color = '#eef0f2') => {
         bgLayers.forEach(layer => {
           try {
             mlMap.setPaintProperty(layer.id, 'background-color', color)
-          } catch (err) {
-            console.warn('⚠️ [BG Color] 更新 background layer 失敗:', layer.id, err)
-          }
+          } catch (err) {}
         })
         return
       }
@@ -513,9 +485,7 @@ const ensureBackgroundColor = (mlMap, color = '#eef0f2') => {
           mlMap.moveLayer('custom-fallback-bg', firstLayerId)
         } catch (e) {}
       }
-    } catch (err) {
-      console.warn('⚠️ [BG Color] 延後重試或略過:', err?.message || err)
-    }
+    } catch (err) {}
   }
 
   if (mlMap.isStyleLoaded()) {
@@ -525,7 +495,6 @@ const ensureBackgroundColor = (mlMap, color = '#eef0f2') => {
   }
 }
 
-// 計算屬性：根據搜尋關鍵字即時過濾圖層
 const filteredLayersByZoom = computed(() => {
   if (!searchKeyword.value.trim()) {
     return dynamicLayersByZoom.value
@@ -544,17 +513,278 @@ const filteredLayersByZoom = computed(() => {
   return result
 })
 
-// 切換特定 Zoom 群組的收合/展開
+const filteredDisabledLayers = computed(() => {
+  if (!searchKeyword.value.trim()) {
+    return disabledLayersList.value
+  }
+  const keyword = searchKeyword.value.toLowerCase()
+  return disabledLayersList.value.filter(layer =>
+    layer.id.toLowerCase().includes(keyword)
+  )
+})
+
 const toggleGroupCollapse = (zoomLevel) => {
   collapsedGroups[zoomLevel] = !collapsedGroups[zoomLevel]
 }
 
-// 切換整個控制面板的最小化/展開
 const togglePanelMinimize = () => {
   isPanelMinimized.value = !isPanelMinimized.value
 }
 
-// 建立 Supercluster 索引
+const getNextLayerIdInStyle = (mlMap, layerId) => {
+  const layers = mlMap?.getStyle?.()?.layers || []
+  const idx = layers.findIndex(l => l.id === layerId)
+  if (idx >= 0 && idx + 1 < layers.length) {
+    return layers[idx + 1].id
+  }
+  return undefined
+}
+
+const recordAndSetPaint = (mlMap, snap, layerId, prop, value) => {
+  try {
+    const prev = mlMap.getPaintProperty(layerId, prop)
+    snap.paint[prop] = prev !== undefined ? JSON.parse(JSON.stringify(prev)) : undefined
+  } catch (e) {
+    snap.paint[prop] = undefined
+  }
+  try {
+    mlMap.setPaintProperty(layerId, prop, value)
+  } catch (e) {}
+}
+
+const recordAndSetLayout = (mlMap, snap, layerId, prop, value) => {
+  try {
+    const prev = mlMap.getLayoutProperty(layerId, prop)
+    snap.layout[prop] = prev !== undefined ? JSON.parse(JSON.stringify(prev)) : undefined
+  } catch (e) {
+    snap.layout[prop] = undefined
+  }
+  try {
+    mlMap.setLayoutProperty(layerId, prop, value)
+  } catch (e) {}
+}
+
+const clearAllHighlights = (mlMap = realMlMap) => {
+  if (!mlMap || highlightedLayerSnapshots.size === 0) {
+    highlightedLayerSnapshots.clear()
+    activeHighlightedLayerIds.clear()
+    return
+  }
+
+  for (const [layerId, snap] of highlightedLayerSnapshots.entries()) {
+    try {
+      if (mlMap.getLayer(layerId) && snap) {
+        if (snap.origMinZoom !== undefined && typeof mlMap.setMinZoom === 'function') {
+          mlMap.setMinZoom(layerId, snap.origMinZoom)
+        }
+        if (snap.origMaxZoom !== undefined && typeof mlMap.setMaxZoom === 'function') {
+          mlMap.setMaxZoom(layerId, snap.origMaxZoom)
+        }
+        if ('origFilter' in snap) {
+          mlMap.setFilter(layerId, snap.origFilter ?? null)
+        }
+        Object.entries(snap.layout || {}).forEach(([prop, val]) => {
+          try { mlMap.setLayoutProperty(layerId, prop, val) } catch (e) {}
+        })
+        Object.entries(snap.paint || {}).forEach(([prop, val]) => {
+          try { mlMap.setPaintProperty(layerId, prop, val) } catch (e) {}
+        })
+        if (snap.beforeId && mlMap.getLayer(snap.beforeId)) {
+          try { mlMap.moveLayer(layerId, snap.beforeId) } catch (e) {}
+        }
+      }
+    } catch (e) {}
+  }
+
+  highlightedLayerSnapshots.clear()
+  activeHighlightedLayerIds.clear()
+}
+
+// 從 GeoJSON Geometry 提取第一個可用嘅 [lng, lat] 座標
+const extractFirstLngLat = (geometry) => {
+  if (!geometry || !geometry.coordinates) return null
+  const c = geometry.coordinates
+  const type = geometry.type
+
+  if (type === 'Point' && Array.isArray(c) && c.length >= 2) {
+    return [Number(c[0]), Number(c[1])]
+  }
+  if ((type === 'LineString' || type === 'MultiPoint') && Array.isArray(c[0]) && c[0].length >= 2) {
+    return [Number(c[0][0]), Number(c[0][1])]
+  }
+  if ((type === 'Polygon' || type === 'MultiLineString') && Array.isArray(c[0]?.[0]) && c[0][0].length >= 2) {
+    return [Number(c[0][0][0]), Number(c[0][0][1])]
+  }
+  if (type === 'MultiPolygon' && Array.isArray(c[0]?.[0]?.[0]) && c[0][0][0].length >= 2) {
+    return [Number(c[0][0][0][0]), Number(c[0][0][0][1])]
+  }
+  return null
+}
+
+// 決定高亮時要跳轉嘅目標 Zoom Level
+const resolveTargetHighlightZoom = (spec, currentZ) => {
+  const minZ = typeof spec?.minzoom === 'number' ? spec.minzoom : 0
+  if (minZ > 0) {
+    return Math.min(20, Math.max(minZ, currentZ))
+  }
+  return Math.min(20, Math.max(13, currentZ))
+}
+
+// 高亮 / 取消高亮單一圖層（只針對當前已 render 嘅圖層，高亮並 Pan 去其中一粒 Feature）
+const toggleLayerHighlight = (layer) => {
+  if (!realMlMap || !layer?.id) return
+
+  const layerId = layer.id
+  const styleLayers = realMlMap.getStyle()?.layers || []
+  const currentSpec = styleLayers.find(l => l.id === layerId)
+  if (!currentSpec || !realMlMap.getLayer(layerId)) {
+    console.warn(`⚠️ [Highlight] 找不到圖層 ${layerId}`)
+    return
+  }
+
+  const prevUserState = layerUserStates.get(layerId) || {}
+
+  if (!layer.highlighted) {
+    disabledLayerIds.delete(layerId)
+
+    const beforeId = getNextLayerIdInStyle(realMlMap, layerId)
+    const snap = {
+      origMinZoom: currentSpec.minzoom,
+      origMaxZoom: currentSpec.maxzoom,
+      origFilter: currentSpec.filter !== undefined ? JSON.parse(JSON.stringify(currentSpec.filter)) : undefined,
+      beforeId,
+      paint: {},
+      layout: {}
+    }
+    highlightedLayerSnapshots.set(layerId, snap)
+    activeHighlightedLayerIds.add(layerId)
+
+    try {
+      if (typeof realMlMap.setMinZoom === 'function') realMlMap.setMinZoom(layerId, 0)
+      if (typeof realMlMap.setMaxZoom === 'function') realMlMap.setMaxZoom(layerId, 24)
+    } catch (e) {}
+
+    recordAndSetLayout(realMlMap, snap, layerId, 'visibility', 'visible')
+
+    if (currentSpec.type === 'line') {
+      recordAndSetPaint(realMlMap, snap, layerId, 'line-color', '#ff007f')
+      recordAndSetPaint(realMlMap, snap, layerId, 'line-width', 7)
+      recordAndSetPaint(realMlMap, snap, layerId, 'line-opacity', 1)
+    } else if (currentSpec.type === 'fill') {
+      recordAndSetPaint(realMlMap, snap, layerId, 'fill-color', '#ff007f')
+      recordAndSetPaint(realMlMap, snap, layerId, 'fill-opacity', 0.72)
+      recordAndSetPaint(realMlMap, snap, layerId, 'fill-outline-color', '#00e5ff')
+    } else if (currentSpec.type === 'circle') {
+      recordAndSetPaint(realMlMap, snap, layerId, 'circle-color', '#ff007f')
+      recordAndSetPaint(realMlMap, snap, layerId, 'circle-radius', 11)
+      recordAndSetPaint(realMlMap, snap, layerId, 'circle-opacity', 1)
+      recordAndSetPaint(realMlMap, snap, layerId, 'circle-stroke-color', '#ffff00')
+      recordAndSetPaint(realMlMap, snap, layerId, 'circle-stroke-width', 3)
+    } else if (currentSpec.type === 'symbol') {
+      if (currentSpec.layout?.['text-field']) {
+        recordAndSetPaint(realMlMap, snap, layerId, 'text-color', '#ffff00')
+        recordAndSetPaint(realMlMap, snap, layerId, 'text-halo-color', '#ff007f')
+        recordAndSetPaint(realMlMap, snap, layerId, 'text-halo-width', 3)
+        recordAndSetLayout(realMlMap, snap, layerId, 'text-allow-overlap', true)
+        recordAndSetLayout(realMlMap, snap, layerId, 'text-ignore-placement', true)
+      }
+      if (currentSpec.layout?.['icon-image']) {
+        recordAndSetPaint(realMlMap, snap, layerId, 'icon-opacity', 1)
+        recordAndSetLayout(realMlMap, snap, layerId, 'icon-allow-overlap', true)
+        recordAndSetLayout(realMlMap, snap, layerId, 'icon-ignore-placement', true)
+      }
+    }
+
+    try {
+      realMlMap.moveLayer(layerId)
+      realMlMap.triggerRepaint()
+    } catch (e) {}
+
+    layer.highlighted = true
+    layer.visible = true
+    layerUserStates.set(layerId, {
+      ...prevUserState,
+      highlighted: true,
+      visible: true
+    })
+
+    // 既然該 layer 已喺當前畫面 render 緊，直接拎畫面入面其中一粒 feature pan 過去並調至合適 zoom
+    try {
+      const renderedFeats = realMlMap.queryRenderedFeatures({ layers: [layerId] }) || []
+      if (renderedFeats.length > 0 && mapInstance) {
+        const picked = renderedFeats[Math.floor(renderedFeats.length / 2)] || renderedFeats[0]
+        const lngLat = extractFirstLngLat(picked.geometry)
+        if (lngLat && !Number.isNaN(lngLat[0]) && !Number.isNaN(lngLat[1])) {
+          const currentZ = Number(mapInstance.getZoom ? mapInstance.getZoom() : currentZoom.value)
+          const targetZoom = resolveTargetHighlightZoom(currentSpec, currentZ)
+          if (Math.abs(targetZoom - currentZ) >= 0.05) {
+            mapInstance.setView([lngLat[1], lngLat[0]], targetZoom, { animate: true })
+          } else {
+            mapInstance.panTo([lngLat[1], lngLat[0]], { animate: true })
+          }
+        }
+      }
+    } catch (e) {}
+
+    scheduleRenderedLayersRefresh(150)
+  } else {
+    const snap = highlightedLayerSnapshots.get(layerId)
+    try {
+      if (snap) {
+        try {
+          if (snap.origMinZoom !== undefined && typeof realMlMap.setMinZoom === 'function') {
+            realMlMap.setMinZoom(layerId, snap.origMinZoom)
+          }
+          if (snap.origMaxZoom !== undefined && typeof realMlMap.setMaxZoom === 'function') {
+            realMlMap.setMaxZoom(layerId, snap.origMaxZoom)
+          }
+        } catch (e) {}
+
+        if ('origFilter' in snap) {
+          try {
+            realMlMap.setFilter(layerId, snap.origFilter ?? null)
+          } catch (e) {}
+        }
+
+        Object.entries(snap.layout || {}).forEach(([prop, val]) => {
+          try {
+            realMlMap.setLayoutProperty(layerId, prop, val)
+          } catch (e) {}
+        })
+
+        Object.entries(snap.paint || {}).forEach(([prop, val]) => {
+          try {
+            realMlMap.setPaintProperty(layerId, prop, val)
+          } catch (e) {}
+        })
+
+        if (snap.beforeId && realMlMap.getLayer(snap.beforeId)) {
+          try {
+            realMlMap.moveLayer(layerId, snap.beforeId)
+          } catch (e) {}
+        }
+      }
+
+      layer.highlighted = false
+      layer.visible = realMlMap.getLayoutProperty(layerId, 'visibility') !== 'none'
+      highlightedLayerSnapshots.delete(layerId)
+      activeHighlightedLayerIds.delete(layerId)
+      layerUserStates.set(layerId, {
+        ...prevUserState,
+        highlighted: false,
+        visible: layer.visible
+      })
+
+      try {
+        realMlMap.triggerRepaint()
+      } catch (e) {}
+      scheduleRenderedLayersRefresh(150)
+    } catch (err) {
+      console.error(`❌ [Highlight] 取消高亮圖層 "${layerId}" 失敗:`, err)
+    }
+  }
+}
+
 const buildSuperclusterIndex = (geoJsonData, radius = 50, maxZoom = 16) => {
   if (!geoJsonData || !Array.isArray(geoJsonData.features)) return null
   const validFeatures = geoJsonData.features.filter(feat => {
@@ -570,7 +800,6 @@ const buildSuperclusterIndex = (geoJsonData, radius = 50, maxZoom = 16) => {
   return sc
 }
 
-// 取得目前視角 padded bbox（供 Supercluster 查詢）
 const getMapPaddedBbox = (map) => {
   const bounds = map?.getBounds?.()
   if (!bounds) return [-180, -85, 180, 85]
@@ -578,7 +807,6 @@ const getMapPaddedBbox = (map) => {
   return [padded.getWest(), padded.getSouth(), padded.getEast(), padded.getNorth()]
 }
 
-// 輕量 Leaflet 點位分組計算：autoCluster = true 時按像素半徑聚合，false 時輸出全部原始單點
 const computeLeafletClusters = (map, geoJsonData, clusterRadiusPx = 52, clusterMaxZoom = 16, autoCluster = true) => {
   if (!map || !geoJsonData || !Array.isArray(geoJsonData.features)) return []
 
@@ -663,18 +891,13 @@ const computeLeafletClusters = (map, geoJsonData, clusterRadiusPx = 52, clusterM
   return items
 }
 
-// 重新繪製 Leaflet 3DPN 自訂像素分組圖層
 const renderLeaflet3dpnClusters = (map = mapInstance) => {
   if (!map || !leaflet3dpnClusterGroup || !leaflet3dpnRawGeoJson) return
-
   const L = window.L
   if (!L) return
 
   leaflet3dpnClusterGroup.clearLayers()
-
-  if (!leafletGeoJsonVisible.value) {
-    return
-  }
+  if (!leafletGeoJsonVisible.value) return
 
   if (!leafletSvgRenderer) {
     leafletSvgRenderer = L.svg({ padding: 0.5 })
@@ -730,7 +953,6 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
       circle.on('click', (e) => {
         L.DomEvent.stopPropagation(e)
         const nextZoom = Math.min(20, Number((map.getZoom() + 2).toFixed(1)))
-        console.log('🔍 [Leaflet 3DPN 自訂分組 Cluster] 點擊放大:', { count: item.count, nextZoom })
         map.setView([item.lat, item.lng], nextZoom, { animate: true })
       })
 
@@ -752,17 +974,11 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
       marker.bindPopup(popupHtml, { maxWidth: 320 })
 
       marker.on('mouseover', () => {
-        if (map?.getContainer) {
-          map.getContainer().style.cursor = 'pointer'
-        }
+        if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
       })
-
       marker.on('mouseout', () => {
-        if (map?.getContainer) {
-          map.getContainer().style.cursor = ''
-        }
+        if (map?.getContainer) map.getContainer().style.cursor = ''
       })
-
       marker.on('click', (e) => {
         L.DomEvent.stopPropagation(e)
         marker.openPopup(e.latlng)
@@ -777,7 +993,6 @@ const renderLeaflet3dpnClusters = (map = mapInstance) => {
   }
 }
 
-// 重新繪製 Leaflet 3DPN Supercluster 圖層
 const renderLeaflet3dpnSupercluster = (map = mapInstance) => {
   if (!map || !leaflet3dpnSuperclusterGroup || !leaflet3dpnSuperclusterIndex || !leaflet3dpnRawGeoJson) return
   const L = window.L
@@ -862,7 +1077,6 @@ const renderLeaflet3dpnSupercluster = (map = mapInstance) => {
         L.DomEvent.stopPropagation(e)
         const expansionZoom = leaflet3dpnSuperclusterIndex.getClusterExpansionZoom(clusterId)
         const targetZoom = Math.min(20, Math.max(Number((map.getZoom() + 1.5).toFixed(1)), expansionZoom + 1))
-        console.log('🔍 [Leaflet 3DPN Supercluster] 點擊放大:', { clusterId, count, expansionZoom, targetZoom })
         map.setView([lat, lng], targetZoom, { animate: true })
       })
 
@@ -903,54 +1117,38 @@ const renderLeaflet3dpnSupercluster = (map = mapInstance) => {
   }
 }
 
-// 1A. 控制 Leaflet GeoJSON Layer 顯隱 (3DPN · 自訂分組)
 const toggleLeafletGeoJson = () => {
-  if (!mapInstance || !leaflet3dpnClusterGroup) {
-    console.warn('⚠️ [Leaflet 3DPN] mapInstance 或 leaflet3dpnClusterGroup 尚未就緒')
-    logLeafletPointDiagnostics('toggle-not-ready')
-    return
-  }
+  if (!mapInstance || !leaflet3dpnClusterGroup) return
 
   if (leafletGeoJsonVisible.value) {
     if (!mapInstance.hasLayer(leaflet3dpnClusterGroup)) {
       leaflet3dpnClusterGroup.addTo(mapInstance)
     }
     renderLeaflet3dpnClusters(mapInstance)
-    console.log(`✅ [Leaflet 3DPN 自訂分組] 已開啟點圖層（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
   } else {
     leaflet3dpnClusterGroup.clearLayers()
     if (mapInstance.hasLayer(leaflet3dpnClusterGroup)) {
       mapInstance.removeLayer(leaflet3dpnClusterGroup)
     }
-    console.log('ℹ️ [Leaflet 3DPN 自訂分組] 已關閉點圖層')
   }
-
-  setTimeout(() => logLeafletPointDiagnostics('after-toggle'), 150)
 }
 
-// 1B. 控制 Leaflet 3DPN Supercluster Layer 顯隱
 const toggleLeaflet3dpnSupercluster = () => {
-  if (!mapInstance || !leaflet3dpnSuperclusterGroup) {
-    console.warn('⚠️ [Leaflet 3DPN Supercluster] 尚未就緒')
-    return
-  }
+  if (!mapInstance || !leaflet3dpnSuperclusterGroup) return
 
   if (leaflet3dpnSuperclusterVisible.value) {
     if (!mapInstance.hasLayer(leaflet3dpnSuperclusterGroup)) {
       leaflet3dpnSuperclusterGroup.addTo(mapInstance)
     }
     renderLeaflet3dpnSupercluster(mapInstance)
-    console.log(`✅ [Leaflet 3DPN Supercluster] 已開啟點圖層（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
   } else {
     leaflet3dpnSuperclusterGroup.clearLayers()
     if (mapInstance.hasLayer(leaflet3dpnSuperclusterGroup)) {
       mapInstance.removeLayer(leaflet3dpnSuperclusterGroup)
     }
-    console.log('ℹ️ [Leaflet 3DPN Supercluster] 已關閉點圖層')
   }
 }
 
-// 移除 MapLibre 原生浮動卡片
 const removeMaplibreCard = () => {
   if (mlPopupCardEl && mlPopupCardEl.parentElement) {
     mlPopupCardEl.parentElement.removeChild(mlPopupCardEl)
@@ -959,7 +1157,6 @@ const removeMaplibreCard = () => {
   mlPopupLngLat = null
 }
 
-// 依 MapLibre 經緯度投影更新浮動卡片位置
 const updateMaplibreCardPosition = (mlMap) => {
   if (!mlMap || !mlPopupCardEl || !mlPopupLngLat || typeof mlMap.project !== 'function') return
   try {
@@ -982,12 +1179,9 @@ const updateMaplibreCardPosition = (mlMap) => {
 
     mlPopupCardEl.style.left = `${left}px`
     mlPopupCardEl.style.top = `${top}px`
-  } catch (err) {
-    console.warn('⚠️ [MapLibre Card] 更新位置失敗:', err)
-  }
+  } catch (err) {}
 }
 
-// 在 MapLibre 容器內顯示原生浮動屬性卡片
 const showMaplibreNativeCard = (mlMap, lngLat, props, sourceTag = 'MapLibre') => {
   if (!mlMap || typeof mlMap.getCanvas !== 'function') return
   const canvas = mlMap.getCanvas()
@@ -1030,7 +1224,6 @@ const showMaplibreNativeCard = (mlMap, lngLat, props, sourceTag = 'MapLibre') =>
   closeBtn.addEventListener('click', (ev) => {
     ev.stopPropagation()
     removeMaplibreCard()
-    console.log('❎ [MapLibre Card] 已手動關閉屬性卡片')
   })
 
   const body = document.createElement('div')
@@ -1053,20 +1246,8 @@ const showMaplibreNativeCard = (mlMap, lngLat, props, sourceTag = 'MapLibre') =>
     mlMap.on('move', mlPopupMoveHandler)
     mlMap.on('zoom', mlPopupMoveHandler)
   }
-
-  const rect = card.getBoundingClientRect()
-  console.log('🪟 [MapLibre Card] 已建立並顯示於畫面:', {
-    sourceTag,
-    lngLat,
-    left: Math.round(rect.left),
-    top: Math.round(rect.top),
-    width: Math.round(rect.width),
-    height: Math.round(rect.height),
-    zIndex: window.getComputedStyle(card).zIndex
-  })
 }
 
-// 同步 MapLibre 3DPN 單點與 Cluster 圖層順序、filter 及顯隱
 const syncMaplibre3dpnLayersVisibility = (mlMap, visible) => {
   if (!mlMap) return
   const pointVis = visible ? 'visible' : 'none'
@@ -1095,13 +1276,9 @@ const syncMaplibre3dpnLayersVisibility = (mlMap, visible) => {
   }
 }
 
-// 2. 控制 MapLibre GeoJSON Layer 顯隱 (3DPN)
 const toggleMaplibreGeoJson = () => {
-  if (!realMlMap) {
-    console.warn('⚠️ [MapLibre Point] realMlMap 尚未就緒')
-    return
-  }
-  enableMaplibreCanvasPointerEvents(realMlMap, 'toggle-maplibre-layer')
+  if (!realMlMap) return
+  enableMaplibreCanvasPointerEvents(realMlMap)
 
   if (!maplibreGeoJsonVisible.value) {
     removeMaplibreCard()
@@ -1110,15 +1287,10 @@ const toggleMaplibreGeoJson = () => {
   const hasAnyLayer = realMlMap.getLayer(ML_3DPN_POINT_LAYER_ID) || realMlMap.getLayer(ML_3DPN_CLUSTER_LAYER_ID)
   if (hasAnyLayer) {
     syncMaplibre3dpnLayersVisibility(realMlMap, maplibreGeoJsonVisible.value)
-    console.log(`✅ [MapLibre Point] visibility = ${maplibreGeoJsonVisible.value ? 'visible' : 'none'}（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
-  } else {
-    console.warn(`⚠️ [MapLibre Point] 尚未建立 3DPN 圖層`)
   }
-
-  logMaplibrePointDiagnostics('after-toggle', ML_3DPN_POINT_LAYER_ID)
+  scheduleRenderedLayersRefresh(150)
 }
 
-// 3. 即時調整 Map Label 字體大小
 const updateLabelTextSize = () => {
   if (!realMlMap) return
   const style = realMlMap.getStyle()
@@ -1128,14 +1300,11 @@ const updateLabelTextSize = () => {
     if (layer.type === 'symbol' && layer.layout && layer.layout['text-field']) {
       try {
         realMlMap.setLayoutProperty(layer.id, 'text-size', labelTextSize.value)
-      } catch (e) {
-        // 忽略不支援 text-size 的圖層
-      }
+      } catch (e) {}
     }
   })
 }
 
-// 產生點圖層 Popup HTML，優先顯示常用屬性，其餘欄位亦完整列出
 const buildPointPopupHtml = (props = {}, sourceTag = '') => {
   const priorityKeys = [
     'id',
@@ -1193,7 +1362,6 @@ const buildPointPopupHtml = (props = {}, sourceTag = '') => {
   `
 }
 
-// 將 StopIDFull.json 陣列轉為標準 GeoJSON FeatureCollection（shape: [lat, lng] -> coordinates: [lng, lat]）
 const convertStopArrayToGeoJson = (rawArray = []) => {
   if (!Array.isArray(rawArray)) {
     return { type: 'FeatureCollection', features: [] }
@@ -1227,18 +1395,13 @@ const convertStopArrayToGeoJson = (rawArray = []) => {
   }
 }
 
-// 重新繪製 Leaflet StopIDFull 自訂像素分組圖層（綠色系）
 const renderStopLeafletClusters = (map = mapInstance) => {
   if (!map || !stopLeafletClusterGroup || !stopRawGeoJsonData) return
-
   const L = window.L
   if (!L) return
 
   stopLeafletClusterGroup.clearLayers()
-
-  if (!stopLeafletVisible.value) {
-    return
-  }
+  if (!stopLeafletVisible.value) return
 
   if (!leafletSvgRenderer) {
     leafletSvgRenderer = L.svg({ padding: 0.5 })
@@ -1337,18 +1500,13 @@ const renderStopLeafletClusters = (map = mapInstance) => {
   }
 }
 
-// 重新繪製 Leaflet StopIDFull Supercluster 圖層
 const renderStopSuperclusterLeaflet = (map = mapInstance) => {
   if (!map || !stopSuperclusterGroup || !stopSuperclusterIndex || !stopRawGeoJsonData) return
-
   const L = window.L
   if (!L) return
 
   stopSuperclusterGroup.clearLayers()
-
-  if (!stopSuperclusterVisible.value) {
-    return
-  }
+  if (!stopSuperclusterVisible.value) return
 
   if (!leafletSvgRenderer) {
     leafletSvgRenderer = L.svg({ padding: 0.5 })
@@ -1426,7 +1584,6 @@ const renderStopSuperclusterLeaflet = (map = mapInstance) => {
         L.DomEvent.stopPropagation(e)
         const expansionZoom = stopSuperclusterIndex.getClusterExpansionZoom(clusterId)
         const targetZoom = Math.min(20, Math.max(Number((map.getZoom() + 1.5).toFixed(1)), expansionZoom + 1))
-        console.log('🔍 [StopIDFull Supercluster] 點擊放大:', { clusterId, count, expansionZoom, targetZoom })
         map.setView([lat, lng], targetZoom, { animate: true })
       })
 
@@ -1470,7 +1627,6 @@ const renderStopSuperclusterLeaflet = (map = mapInstance) => {
   }
 }
 
-// 統一綁定 Leaflet Cluster 視角更新監聽器（3DPN 自訂/Supercluster + StopIDFull 自訂/Supercluster）
 const ensureLeafletClusterViewportListeners = (map) => {
   if (!map || leafletClustersMoveEndHandler) return
   leafletClustersMoveEndHandler = () => {
@@ -1491,51 +1647,38 @@ const ensureLeafletClusterViewportListeners = (map) => {
   map.on('zoomend', leafletClustersMoveEndHandler)
 }
 
-// 控制 StopIDFull Leaflet 自訂分組圖層顯隱
 const toggleStopLeafletLayer = () => {
-  if (!mapInstance || !stopLeafletClusterGroup) {
-    console.warn('⚠️ [StopIDFull Leaflet 自訂分組] 圖層尚未就緒')
-    return
-  }
+  if (!mapInstance || !stopLeafletClusterGroup) return
 
   if (stopLeafletVisible.value) {
     if (!mapInstance.hasLayer(stopLeafletClusterGroup)) {
       stopLeafletClusterGroup.addTo(mapInstance)
     }
     renderStopLeafletClusters(mapInstance)
-    console.log(`✅ [StopIDFull Leaflet 自訂分組] 已開啟車站圖層（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
   } else {
     stopLeafletClusterGroup.clearLayers()
     if (mapInstance.hasLayer(stopLeafletClusterGroup)) {
       mapInstance.removeLayer(stopLeafletClusterGroup)
     }
-    console.log('ℹ️ [StopIDFull Leaflet 自訂分組] 已關閉車站圖層')
   }
 }
 
-// 控制 StopIDFull Leaflet Supercluster 圖層顯隱
 const toggleStopSuperclusterLayer = () => {
-  if (!mapInstance || !stopSuperclusterGroup) {
-    console.warn('⚠️ [StopIDFull Leaflet Supercluster] 圖層尚未就緒')
-    return
-  }
+  if (!mapInstance || !stopSuperclusterGroup) return
 
   if (stopSuperclusterVisible.value) {
     if (!mapInstance.hasLayer(stopSuperclusterGroup)) {
       stopSuperclusterGroup.addTo(mapInstance)
     }
     renderStopSuperclusterLeaflet(mapInstance)
-    console.log(`✅ [StopIDFull Leaflet Supercluster] 已開啟車站圖層（Auto Cluster: ${isAutoClusterEnabled.value ? 'ON' : 'OFF'}）`)
   } else {
     stopSuperclusterGroup.clearLayers()
     if (mapInstance.hasLayer(stopSuperclusterGroup)) {
       mapInstance.removeLayer(stopSuperclusterGroup)
     }
-    console.log('ℹ️ [StopIDFull Leaflet Supercluster] 已關閉車站圖層')
   }
 }
 
-// 同步 StopIDFull MapLibre 各 type 單點與 Cluster 圖層順序（point -> cluster -> badgeBg -> count）、filter 及顯隱
 const syncStopMaplibreLayersVisibility = (mlMap, visible) => {
   if (!mlMap || !stopTypeKeys.length) return
   const pointVis = visible ? 'visible' : 'none'
@@ -1576,11 +1719,8 @@ const syncStopMaplibreLayersVisibility = (mlMap, visible) => {
   })
 }
 
-// 切換 Auto Clustering 開關（apply auto clustering / disable auto clustering）
 const toggleAutoClustering = () => {
   isAutoClusterEnabled.value = !isAutoClusterEnabled.value
-  const modeLabel = isAutoClusterEnabled.value ? 'ON (Apply Auto Clustering)' : 'OFF (Disable Auto Clustering)'
-  console.log(`🎛️ [Auto Clustering] 已切換為 ${modeLabel}`)
 
   if (!isAutoClusterEnabled.value) {
     removeMaplibreCard()
@@ -1605,15 +1745,12 @@ const toggleAutoClustering = () => {
       renderStopSuperclusterLeaflet(mapInstance)
     }
   }
+  scheduleRenderedLayersRefresh(150)
 }
 
-// 控制 StopIDFull MapLibre 圖層顯隱
 const toggleStopMaplibreLayer = () => {
-  if (!realMlMap) {
-    console.warn('⚠️ [StopIDFull MapLibre] realMlMap 尚未就緒')
-    return
-  }
-  enableMaplibreCanvasPointerEvents(realMlMap, 'toggle-stop-maplibre')
+  if (!realMlMap) return
+  enableMaplibreCanvasPointerEvents(realMlMap)
   setupCustomIcons(realMlMap)
 
   if (!stopMaplibreVisible.value) {
@@ -1625,13 +1762,10 @@ const toggleStopMaplibreLayer = () => {
   if (hasLayer) {
     syncStopMaplibreLayersVisibility(realMlMap, stopMaplibreVisible.value)
     try { realMlMap.triggerRepaint() } catch (e) {}
-    console.log(`✅ [StopIDFull MapLibre · 分 Type Cluster] visibility = ${stopMaplibreVisible.value ? 'visible' : 'none'}（types: ${stopTypeKeys.join(', ')}）`)
-  } else {
-    console.warn('⚠️ [StopIDFull MapLibre] 尚未建立 StopIDFull MapLibre 分 type 圖層')
   }
+  scheduleRenderedLayersRefresh(150)
 }
 
-// 按 StopIDFull 各 type 建立獨立 Source + Cluster + Badge + Count + Point Layers 與事件
 const initStopMaplibreByType = (map, mlMap, geoJsonData) => {
   if (!mlMap || !geoJsonData?.features) return
 
@@ -1678,7 +1812,6 @@ const initStopMaplibreByType = (map, mlMap, geoJsonData) => {
 
     if (!mlMap.getLayer(clusterLayerId)) {
       if (isGmbCluster) {
-        // 小巴主圖示
         mlMap.addLayer({
           id: clusterLayerId,
           type: 'symbol',
@@ -1740,7 +1873,6 @@ const initStopMaplibreByType = (map, mlMap, geoJsonData) => {
       }
     }
 
-    // GMB 右上角「圓形波波＋數字」組合圖示（由 Canvas 動態生成，確保數字與圓形同圖不偏移）
     if (isGmbCluster && !mlMap.getLayer(badgeBgLayerId)) {
       mlMap.addLayer({
         id: badgeBgLayerId,
@@ -1768,7 +1900,6 @@ const initStopMaplibreByType = (map, mlMap, geoJsonData) => {
       })
     }
 
-    // 非 GMB 類型維持原本純文字層顯示 cluster 數量
     if (!isGmbCluster && !mlMap.getLayer(countLayerId)) {
       mlMap.addLayer({
         id: countLayerId,
@@ -1864,10 +1995,8 @@ const initStopMaplibreByType = (map, mlMap, geoJsonData) => {
   })
 
   syncStopMaplibreLayersVisibility(mlMap, stopMaplibreVisible.value)
-  console.log('✅ [StopIDFull by Type] 已建立獨立 Cluster 圖層:', Object.fromEntries(stopTypeKeys.map(k => [k, groupedFeatures[k].length])))
 }
 
-// 載入 public/StopIDFull.json 並建立 Leaflet 自訂分組 + Leaflet Supercluster + MapLibre 分 Type 圖層
 const initStopIdFullLayers = async (map, mlMap) => {
   try {
     const L = window.L
@@ -1906,55 +2035,32 @@ const initStopIdFullLayers = async (map, mlMap) => {
     }
 
     if (!mlMap) return
-
     initStopMaplibreByType(map, mlMap, stopRawGeoJsonData)
-
-    console.log(`✨ [StopIDFull] 成功載入 ${stopRawGeoJsonData.features.length} 個車站！`)
+    scheduleRenderedLayersRefresh(200)
   } catch (err) {
     console.error('❌ [StopIDFull] 載入 StopIDFull.json 失敗:', err)
   }
 }
 
-// 綁定 MapLibre 單點與 Cluster 原生互動事件 (3DPN)
 const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
   if (!map || !mlMap || !layerId) return
-  enableMaplibreCanvasPointerEvents(mlMap, 'bind-click')
+  enableMaplibreCanvasPointerEvents(mlMap)
 
-  if (mlMap._3dpnClickBound) {
-    console.log('ℹ️ [MapLibre Point + Cluster] click 事件已綁定，略過重複綁定')
-    return
-  }
+  if (mlMap._3dpnClickBound) return
   mlMap._3dpnClickBound = true
 
-  // Cluster 圓圈 hover 與點擊放大展開
-  mlMap.on('mouseenter', ML_3DPN_CLUSTER_LAYER_ID, (e) => {
-    const clusterProps = e.features?.[0]?.properties || {}
-    console.log('🖱️ [MapLibre Cluster] mouseenter:', {
-      cluster_id: clusterProps.cluster_id,
-      point_count: clusterProps.point_count
-    })
-    try {
-      mlMap.getCanvas().style.cursor = 'pointer'
-    } catch (err) {}
-    if (map?.getContainer) {
-      map.getContainer().style.cursor = 'pointer'
-    }
+  mlMap.on('mouseenter', ML_3DPN_CLUSTER_LAYER_ID, () => {
+    try { mlMap.getCanvas().style.cursor = 'pointer' } catch (err) {}
+    if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
   })
 
   mlMap.on('mouseleave', ML_3DPN_CLUSTER_LAYER_ID, () => {
-    try {
-      mlMap.getCanvas().style.cursor = ''
-    } catch (err) {}
-    if (map?.getContainer) {
-      map.getContainer().style.cursor = ''
-    }
+    try { mlMap.getCanvas().style.cursor = '' } catch (err) {}
+    if (map?.getContainer) map.getContainer().style.cursor = ''
   })
 
   mlMap.on('click', ML_3DPN_CLUSTER_LAYER_ID, (e) => {
-    if (!maplibreGeoJsonVisible.value || !isAutoClusterEnabled.value) {
-      console.log('ℹ️ [MapLibre Cluster] 點圖層未勾選或 Auto Cluster 已關閉，略過 cluster click')
-      return
-    }
+    if (!maplibreGeoJsonVisible.value || !isAutoClusterEnabled.value) return
 
     const features = mlMap.queryRenderedFeatures(e.point, {
       layers: [ML_3DPN_CLUSTER_LAYER_ID]
@@ -1963,57 +2069,31 @@ const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
     if (!clusterFeature) return
 
     const clusterId = clusterFeature.properties?.cluster_id
-    const pointCount = clusterFeature.properties?.point_count
     const coords = clusterFeature.geometry?.coordinates
-
-    console.log('🔍 [MapLibre Cluster] onclick 觸發:', {
-      clusterId,
-      pointCount,
-      coordinates: coords
-    })
 
     removeMaplibreCard()
     zoomToExpandCluster(mlMap, ML_3DPN_SOURCE_ID, clusterId, coords, e.lngLat)
   })
 
-  // 單點 hover 與點擊彈出屬性卡片
-  mlMap.on('mouseenter', layerId, (e) => {
-    console.log('🖱️ [MapLibre Point] mouseenter:', {
-      OBJECTID: e.features?.[0]?.properties?.OBJECTID,
-      AliasNameTC: e.features?.[0]?.properties?.AliasNameTC
-    })
-    try {
-      mlMap.getCanvas().style.cursor = 'pointer'
-    } catch (err) {}
-    if (map?.getContainer) {
-      map.getContainer().style.cursor = 'pointer'
-    }
+  mlMap.on('mouseenter', layerId, () => {
+    try { mlMap.getCanvas().style.cursor = 'pointer' } catch (err) {}
+    if (map?.getContainer) map.getContainer().style.cursor = 'pointer'
   })
 
   mlMap.on('mouseleave', layerId, () => {
-    try {
-      mlMap.getCanvas().style.cursor = ''
-    } catch (err) {}
-    if (map?.getContainer) {
-      map.getContainer().style.cursor = ''
-    }
+    try { mlMap.getCanvas().style.cursor = '' } catch (err) {}
+    if (map?.getContainer) map.getContainer().style.cursor = ''
   })
 
   mlMap.on('click', layerId, (e) => {
-    if (!maplibreGeoJsonVisible.value) {
-      console.log('ℹ️ [MapLibre Point] 點圖層目前未勾選，略過 onclick')
-      return
-    }
+    if (!maplibreGeoJsonVisible.value) return
 
     let feature = (e.features && e.features[0]) || null
     if (!feature && e.point) {
       const hits = mlMap.queryRenderedFeatures(e.point, { layers: [layerId] })
       feature = (hits && hits[0]) || null
     }
-    if (!feature) {
-      console.warn('⚠️ [MapLibre Point] click 觸發但未能取得 feature')
-      return
-    }
+    if (!feature) return
 
     const props = feature.properties || {}
     const coords = feature.geometry?.coordinates
@@ -2023,15 +2103,6 @@ const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
         : e.lngLat
           ? [e.lngLat.lng, e.lngLat.lat]
           : null
-
-    console.log('🎯 [MapLibre Point] onclick 觸發:', {
-      OBJECTID: props.OBJECTID,
-      PedestrianRouteID: props.PedestrianRouteID,
-      AliasNameTC: props.AliasNameTC,
-      AliasNameEN: props.AliasNameEN,
-      StreetNameTC: props.StreetNameTC,
-      mlLngLat
-    })
 
     if (!mlLngLat) return
 
@@ -2044,11 +2115,8 @@ const bindMaplibrePointLayerClick = (map, mlMap, layerId) => {
     showMaplibreNativeCard(mlMap, mlLngLat, props, 'MapLibre')
     setTimeout(() => updateMaplibreCardPosition(mlMap), 280)
   })
-
-  console.log(`✅ [MapLibre Point + Cluster] 已成功綁定原生互動至 ${ML_3DPN_CLUSTER_LAYER_ID} 與 ${layerId}`)
 }
 
-// 載入並初始化自訂 Leaflet GeoJSON 資料 (3DPN) 與 Supercluster + MapLibre 點圖層
 const initCustomGeoJsonLayers = async (map, mlMap) => {
   try {
     const L = window.L
@@ -2181,16 +2249,12 @@ const initCustomGeoJsonLayers = async (map, mlMap) => {
 
     syncMaplibre3dpnLayersVisibility(mlMap, maplibreGeoJsonVisible.value)
     bindMaplibrePointLayerClick(map, mlMap, ML_3DPN_POINT_LAYER_ID)
-
-    console.log('✨ [GeoJson + Auto Cluster] 成功載入 Leaflet 自訂分組 + Leaflet Supercluster + MapLibre 3DPN 點圖層！')
-    logLeafletPointDiagnostics('init-complete')
-    logMaplibrePointDiagnostics('init-complete', ML_3DPN_POINT_LAYER_ID)
+    scheduleRenderedLayersRefresh(200)
   } catch (err) {
     console.error('❌ [GeoJson] 載入失敗:', err)
   }
 }
 
-// 動態產生高畫質、100% 透明背景的箭頭圖標、GMB 右上角數字波波並載入自訂 PNG 圖示
 const setupCustomIcons = (mlMap) => {
   if (!mlMap) return
   const basePath = import.meta.env.BASE_URL || '/'
@@ -2211,14 +2275,11 @@ const setupCustomIcons = (mlMap) => {
           try {
             mlMap.triggerRepaint()
           } catch (e) {}
-        } else if (error) {
-          console.warn(`⚠️ [Icons] 載入 ${icon.filename} 失敗 (${iconUrl}):`, error)
         }
       })
     }
   })
 
-  // 預先註冊常見 2~30 數量的波波，並於 styleimagemissing 即時補畫其餘數量
   for (let n = 2; n <= 30; n++) {
     const badgeId = `gmb_badge_${n}`
     if (!mlMap.hasImage(badgeId)) {
@@ -2268,10 +2329,8 @@ const setupCustomIcons = (mlMap) => {
   if (!mlMap.hasImage('arrow_blue')) {
     mlMap.addImage('arrow_blue', createArrowImage('#0084ff'))
   }
-  console.log('✨ [Icons] 成功動態註冊內建高畫質透明箭頭、GMB 右上角數字波波與自訂圖示！')
 }
 
-// 處理手機陀螺儀事件回調
 const handleDeviceOrientation = (event) => {
   if (!realMlMap) return
   const alpha = event.alpha
@@ -2281,7 +2340,6 @@ const handleDeviceOrientation = (event) => {
   }
 }
 
-// 啟動或關閉陀螺儀地圖旋轉
 const toggleGyroCompass = async () => {
   if (isGyroActive.value) {
     window.removeEventListener('deviceorientation', handleDeviceOrientation)
@@ -2311,58 +2369,211 @@ const toggleGyroCompass = async () => {
   }
 }
 
-// 自動從 MapLibre 實例提取所有圖層並分類
-const extractAndGroupLayers = () => {
-  if (!realMlMap) return
+// 建立單一 layer item 物件
+const buildLayerItem = (layer, minZoom, isHighlighted) => {
+  const type = layer.type
+  let defaultColor = '#3388ff'
+  let defaultWidth = 2
+  let hasColor = false
+  let hasWidth = false
+
+  if (layer.paint) {
+    if (layer.paint['line-color']) { hasColor = true; defaultColor = layer.paint['line-color'] }
+    else if (layer.paint['fill-color']) { hasColor = true; defaultColor = layer.paint['fill-color'] }
+    else if (layer.paint['circle-color']) { hasColor = true; defaultColor = layer.paint['circle-color'] }
+
+    if (layer.paint['line-width']) { hasWidth = true; defaultWidth = layer.paint['line-width'] }
+    else if (layer.paint['circle-radius']) { hasWidth = true; defaultWidth = layer.paint['circle-radius'] }
+  }
+
+  const savedState = layerUserStates.get(layer.id) || {}
+  const isDisabled = disabledLayerIds.has(layer.id)
+
+  return {
+    id: layer.id,
+    type: type,
+    minzoom: minZoom,
+    visible: !isDisabled,
+    highlighted: isHighlighted,
+    color: savedState.color || toHexColor(defaultColor, '#3388ff'),
+    width: savedState.width !== undefined ? savedState.width : (typeof defaultWidth === 'number' ? defaultWidth : 2),
+    hasColor: hasColor || type === 'line' || type === 'fill' || type === 'circle',
+    hasWidth: hasWidth || type === 'line' || type === 'circle'
+  }
+}
+
+// 只提取「當前 Map 真正有 Render 出嚟」（加上仍處於高亮狀態）嘅圖層，並將 uncheck / off 圖層分入 disabledLayersList
+const extractAndGroupRenderedLayers = () => {
+  if (!realMlMap || typeof realMlMap.queryRenderedFeatures !== 'function') return
   const style = realMlMap.getStyle()
   if (!style || !style.layers) return
 
-  const groups = {}
+  let renderedFeatures = []
+  try {
+    renderedFeatures = realMlMap.queryRenderedFeatures() || []
+  } catch (e) {
+    renderedFeatures = []
+  }
 
-  style.layers.forEach(layer => {
-    const minZoom = layer.minzoom !== undefined ? layer.minzoom : 0
-    if (!groups[minZoom]) {
-      groups[minZoom] = []
+  const renderedLayerIds = new Set()
+  renderedFeatures.forEach(feat => {
+    const lid = feat?.layer?.id
+    if (lid && lid !== 'custom-fallback-bg' && !disabledLayerIds.has(lid)) {
+      renderedLayerIds.add(lid)
     }
-
-    const type = layer.type
-    let defaultColor = '#3388ff'
-    let defaultWidth = 2
-    let hasColor = false
-    let hasWidth = false
-
-    if (layer.paint) {
-      if (layer.paint['line-color']) { hasColor = true; defaultColor = layer.paint['line-color'] }
-      else if (layer.paint['fill-color']) { hasColor = true; defaultColor = layer.paint['fill-color'] }
-      else if (layer.paint['circle-color']) { hasColor = true; defaultColor = layer.paint['circle-color'] }
-
-      if (layer.paint['line-width']) { hasWidth = true; defaultWidth = layer.paint['line-width'] }
-      else if (layer.paint['circle-radius']) { hasWidth = true; defaultWidth = layer.paint['circle-radius'] }
-    }
-
-    groups[minZoom].push({
-      id: layer.id,
-      type: type,
-      visible: realMlMap.getLayoutProperty(layer.id, 'visibility') !== 'none',
-      color: toHexColor(defaultColor, '#3388ff'),
-      width: typeof defaultWidth === 'number' ? defaultWidth : 2,
-      hasColor: hasColor || type === 'line' || type === 'fill' || type === 'circle',
-      hasWidth: hasWidth || type === 'line' || type === 'circle'
-    })
   })
 
-  dynamicLayersByZoom.value = groups
+  const styleLayerMap = new Map()
+  style.layers.forEach(l => {
+    styleLayerMap.set(l.id, l)
+  })
+
+  // 清理已不存在於當前 style 嘅 disabledLayerIds
+  for (const did of Array.from(disabledLayerIds)) {
+    if (!styleLayerMap.has(did)) {
+      disabledLayerIds.delete(did)
+    }
+  }
+
+  // 1. 建立「已關閉 / Uncheck / Disable」清單（依 style.layers 原始順序）
+  const offItems = []
+  style.layers.forEach(layer => {
+    if (!disabledLayerIds.has(layer.id)) return
+    const minZoom = layer.minzoom !== undefined ? layer.minzoom : 0
+    offItems.push(buildLayerItem(layer, minZoom, false))
+  })
+  disabledLayersList.value = offItems
+
+  // 2. 合併：當前有 render 嘅 layer + 仍處於高亮中且未被關閉嘅 layer
+  const candidateIds = new Set([
+    ...renderedLayerIds,
+    ...Array.from(activeHighlightedLayerIds).filter(id => !disabledLayerIds.has(id))
+  ])
+
+  const rawGroups = {}
+
+  candidateIds.forEach(layerId => {
+    const layer = styleLayerMap.get(layerId)
+    if (!layer) return
+
+    const minZoom = layer.minzoom !== undefined ? layer.minzoom : 0
+    if (!rawGroups[minZoom]) {
+      rawGroups[minZoom] = new Map()
+    }
+
+    const isHighlighted =
+      highlightedLayerSnapshots.has(layer.id) ||
+      activeHighlightedLayerIds.has(layer.id)
+
+    rawGroups[minZoom].set(layer.id, buildLayerItem(layer, minZoom, isHighlighted))
+  })
+
+  const sortedGroups = {}
+  Object.keys(rawGroups).forEach(zoomKey => {
+    const mapInGroup = rawGroups[zoomKey]
+    const prevOrder = groupLayerOrder.get(zoomKey) || []
+    const nextOrder = [...prevOrder.filter(id => mapInGroup.has(id))]
+
+    style.layers.forEach(l => {
+      if (mapInGroup.has(l.id) && !nextOrder.includes(l.id)) {
+        nextOrder.push(l.id)
+      }
+    })
+
+    groupLayerOrder.set(zoomKey, nextOrder)
+    sortedGroups[zoomKey] = nextOrder.map(id => mapInGroup.get(id)).filter(Boolean)
+  })
+
+  dynamicLayersByZoom.value = sortedGroups
 }
 
-// 1. 切換圖層 On/Off
-const toggleLayerVisibility = (layer) => {
-  if (!realMlMap) return
-  const visibility = layer.visible ? 'visible' : 'none'
-  try {
-    realMlMap.setLayoutProperty(layer.id, 'visibility', visibility)
-  } catch (e) {
-    console.warn(`切換圖層 ${layer.id} 顯隱失敗:`, e)
+// 延遲刷新當前已 Render 圖層清單（避免 move/zoom 期間頻繁重算）
+const scheduleRenderedLayersRefresh = (delay = 150) => {
+  if (renderedRefreshTimer) {
+    clearTimeout(renderedRefreshTimer)
   }
+  renderedRefreshTimer = setTimeout(() => {
+    extractAndGroupRenderedLayers()
+  }, delay)
+}
+
+// 綁定 Leaflet 視角變動監聽，令 panel 名單跟隨當前已 render 嘅 layer 更新
+const ensureViewportRenderedLayersSync = (map) => {
+  if (!map || viewportSyncBoundMap === map) return
+  viewportSyncBoundMap = map
+
+  const onViewportChange = () => {
+    scheduleRenderedLayersRefresh(180)
+  }
+
+  map.on('moveend', onViewportChange)
+  map.on('zoomend', onViewportChange)
+}
+
+// 1. 切換圖層 On/Off（uncheck 時移入「已關閉 / Uncheck 圖層」清單）
+const toggleLayerVisibility = (layer) => {
+  if (!realMlMap || !layer?.id) return
+
+  if (!layer.visible) {
+    // 若處於高亮狀態，先還原高亮快照
+    if (highlightedLayerSnapshots.has(layer.id)) {
+      const snap = highlightedLayerSnapshots.get(layer.id)
+      try {
+        if (snap?.origMinZoom !== undefined && typeof realMlMap.setMinZoom === 'function') {
+          realMlMap.setMinZoom(layer.id, snap.origMinZoom)
+        }
+        if (snap?.origMaxZoom !== undefined && typeof realMlMap.setMaxZoom === 'function') {
+          realMlMap.setMaxZoom(layer.id, snap.origMaxZoom)
+        }
+        if (snap && 'origFilter' in snap) {
+          realMlMap.setFilter(layer.id, snap.origFilter ?? null)
+        }
+        Object.entries(snap?.layout || {}).forEach(([prop, val]) => {
+          try { realMlMap.setLayoutProperty(layer.id, prop, val) } catch (e) {}
+        })
+        Object.entries(snap?.paint || {}).forEach(([prop, val]) => {
+          try { realMlMap.setPaintProperty(layer.id, prop, val) } catch (e) {}
+        })
+        if (snap?.beforeId && realMlMap.getLayer(snap.beforeId)) {
+          try { realMlMap.moveLayer(layer.id, snap.beforeId) } catch (e) {}
+        }
+      } catch (e) {}
+      highlightedLayerSnapshots.delete(layer.id)
+    }
+    activeHighlightedLayerIds.delete(layer.id)
+    disabledLayerIds.add(layer.id)
+    layer.highlighted = false
+
+    try {
+      realMlMap.setLayoutProperty(layer.id, 'visibility', 'none')
+    } catch (e) {}
+  } else {
+    disabledLayerIds.delete(layer.id)
+    try {
+      realMlMap.setLayoutProperty(layer.id, 'visibility', 'visible')
+    } catch (e) {}
+  }
+
+  const prev = layerUserStates.get(layer.id) || {}
+  layerUserStates.set(layer.id, { ...prev, visible: layer.visible, highlighted: false })
+  extractAndGroupRenderedLayers()
+}
+
+// 從「已關閉 / Uncheck 圖層」清單 check 返，還原 visibility 並擺返去原本 zoom 組別
+const restoreDisabledLayer = (layer) => {
+  if (!realMlMap || !layer?.id) return
+
+  disabledLayerIds.delete(layer.id)
+  try {
+    realMlMap.setLayoutProperty(layer.id, 'visibility', 'visible')
+    realMlMap.triggerRepaint()
+  } catch (e) {}
+
+  const prev = layerUserStates.get(layer.id) || {}
+  layerUserStates.set(layer.id, { ...prev, visible: true })
+
+  extractAndGroupRenderedLayers()
+  scheduleRenderedLayersRefresh(180)
 }
 
 // 2. 調整圖層顏色
@@ -2371,9 +2582,9 @@ const updateLayerColor = (layer) => {
   try {
     const prop = layer.type === 'fill' ? 'fill-color' : layer.type === 'circle' ? 'circle-color' : 'line-color'
     realMlMap.setPaintProperty(layer.id, prop, layer.color)
-  } catch (e) {
-    console.warn(`設定圖層 ${layer.id} 顏色失敗:`, e)
-  }
+  } catch (e) {}
+  const prev = layerUserStates.get(layer.id) || {}
+  layerUserStates.set(layer.id, { ...prev, color: layer.color })
 }
 
 // 3. 調整圖層大小 / 粗幼
@@ -2382,12 +2593,35 @@ const updateLayerWidth = (layer) => {
   try {
     const prop = layer.type === 'circle' ? 'circle-radius' : 'line-width'
     realMlMap.setPaintProperty(layer.id, prop, layer.width)
-  } catch (e) {
-    console.warn(`設定圖層 ${layer.id} 粗幼失敗:`, e)
+  } catch (e) {}
+  const prev = layerUserStates.get(layer.id) || {}
+  layerUserStates.set(layer.id, { ...prev, width: layer.width })
+}
+
+const attachOverlaysWhenStyleReady = (mlMap) => {
+  const runAttach = () => {
+    try {
+      if (mlMap.getLayer('PPISLAMP')) mlMap.moveLayer('PPISLAMP')
+      if (mlMap.getLayer('PPISWALK')) mlMap.moveLayer('PPISWALK')
+      if (mlMap.getLayer('PPISLIFT')) mlMap.moveLayer('PPISLIFT')
+      if (mlMap.getLayer('centerline-line-layer')) mlMap.moveLayer('centerline-line-layer')
+    } catch (e) {}
+
+    initCustomGeoJsonLayers(mapInstance, mlMap)
+    initStopIdFullLayers(mapInstance, mlMap)
+    initTrafficSpeedGeoJson(mlMap)
+    initNsrGeoJsonLayer(mapInstance, mlMap)
+    scheduleRenderedLayersRefresh(250)
+  }
+
+  if (mlMap.isStyleLoaded && mlMap.isStyleLoaded()) {
+    runAttach()
+  } else {
+    mlMap.once('styledata', runAttach)
+    mlMap.once('load', runAttach)
   }
 }
 
-// 捕捉 MapLibre 實例並進行頂層層級排列
 const captureMapInstance = (layer) => {
   if (!layer) return
 
@@ -2411,6 +2645,7 @@ const captureMapInstance = (layer) => {
       const isNewInstance = realMlMap !== instance
       if (isNewInstance) {
         removeMaplibreCard()
+        clearAllHighlights(realMlMap)
       }
       realMlMap = instance
       if (isNewInstance) {
@@ -2418,7 +2653,7 @@ const captureMapInstance = (layer) => {
       }
       window.mlMap = realMlMap
 
-      enableMaplibreCanvasPointerEvents(realMlMap, 'capture-instance')
+      enableMaplibreCanvasPointerEvents(realMlMap)
       ensureBackgroundColor(realMlMap, '#eef0f2')
       setupCustomIcons(realMlMap)
 
@@ -2426,34 +2661,24 @@ const captureMapInstance = (layer) => {
         realMlMap._bgColorListenerAdded = true
         realMlMap.on('styledata', () => {
           ensureBackgroundColor(realMlMap, '#eef0f2')
-          enableMaplibreCanvasPointerEvents(realMlMap, 'styledata')
+          enableMaplibreCanvasPointerEvents(realMlMap)
           setupCustomIcons(realMlMap)
+          scheduleRenderedLayersRefresh(200)
         })
       }
 
-      try {
-        if (realMlMap.getLayer('PPISLAMP')) {
-          realMlMap.moveLayer('PPISLAMP')
-        }
-        if (realMlMap.getLayer('PPISWALK')) {
-          realMlMap.moveLayer('PPISWALK')
-        }
-        if (realMlMap.getLayer('PPISLIFT')) {
-          realMlMap.moveLayer('PPISLIFT')
-        }
-        if (realMlMap.getLayer('centerline-line-layer')) {
-          realMlMap.moveLayer('centerline-line-layer')
-        }
-      } catch (e) {
-        console.warn('移動圖層失敗:', e)
+      if (!realMlMap._renderSyncListenerAdded) {
+        realMlMap._renderSyncListenerAdded = true
+        realMlMap.on('idle', () => {
+          extractAndGroupRenderedLayers()
+        })
       }
 
-      initCustomGeoJsonLayers(mapInstance, realMlMap)
-      initStopIdFullLayers(mapInstance, realMlMap)
-      initTrafficSpeedGeoJson(realMlMap)
-      initNsrGeoJsonLayer(mapInstance, realMlMap)
+      if (mapInstance) {
+        ensureViewportRenderedLayersSync(mapInstance)
+      }
 
-      extractAndGroupLayers()
+      attachOverlaysWhenStyleReady(realMlMap)
     } else {
       setTimeout(checkInstance, 100)
     }
@@ -2461,18 +2686,19 @@ const captureMapInstance = (layer) => {
   checkInstance()
 }
 
-// 統一的地圖來源切換函式
 const switchMapSource = () => {
   if (!mapInstance) return
 
   removeMaplibreCard()
+  clearAllHighlights(realMlMap)
+  disabledLayerIds.clear()
+  groupLayerOrder.clear()
 
   if (currentActiveLayer && mapInstance.hasLayer(currentActiveLayer)) {
     mapInstance.removeLayer(currentActiveLayer)
   }
 
   if (isDebugModeY.value) {
-    console.log('🛠️ [Map Switch] 切換至 Debug 模式 (本地 tiles pbf)')
     if (glLayerDebug) {
       glLayerDebug.addTo(mapInstance)
       currentActiveLayer = glLayerDebug
@@ -2480,14 +2706,12 @@ const switchMapSource = () => {
     }
   } else {
     if (onlineMapType.value === 'HKeM') {
-      console.log('🌐 [Map Switch] 切換至線上 HKeM (讀取 public/config/maplibre-root.json)')
       if (glLayerHkem) {
         glLayerHkem.addTo(mapInstance)
         currentActiveLayer = glLayerHkem
         captureMapInstance(glLayerHkem)
       }
     } else {
-      console.log('🌐 [Map Switch] 切換至線上 LandsD Map API')
       if (glLayerLandsD) {
         glLayerLandsD.addTo(mapInstance)
         currentActiveLayer = glLayerLandsD
@@ -2500,14 +2724,13 @@ const switchMapSource = () => {
     if (realMlMap) {
       realMlMap.resize()
       ensureBackgroundColor(realMlMap, '#eef0f2')
-      enableMaplibreCanvasPointerEvents(realMlMap, 'switch-source')
+      enableMaplibreCanvasPointerEvents(realMlMap)
       setupCustomIcons(realMlMap)
-      extractAndGroupLayers()
+      extractAndGroupRenderedLayers()
     }
   }, 300)
 }
 
-// 控制 TrafficSpeed 獨立圖層顯隱
 const toggleTrafficSpeedLayer = () => {
   if (!realMlMap) return
   const visibility = trafficSpeedVisible.value ? 'visible' : 'none'
@@ -2517,9 +2740,9 @@ const toggleTrafficSpeedLayer = () => {
   if (realMlMap.getLayer('traffic-speed-arrow-layer')) {
     realMlMap.setLayoutProperty('traffic-speed-arrow-layer', 'visibility', visibility)
   }
+  scheduleRenderedLayersRefresh(150)
 }
 
-// 載入並初始化 trafficspeed.geojson (支援底線與動態箭頭)
 const initTrafficSpeedGeoJson = async (mlMap) => {
   if (!mlMap) return
   try {
@@ -2595,13 +2818,12 @@ const initTrafficSpeedGeoJson = async (mlMap) => {
 
     mlMap.moveLayer(lineLayerId)
     mlMap.moveLayer(arrowLayerId)
-    console.log('✨ [TrafficSpeed] 成功載入 trafficspeed 獨立圖層與動態箭頭！')
+    scheduleRenderedLayersRefresh(200)
   } catch (err) {
     console.error('❌ [TrafficSpeed] 載入 trafficspeed.geojson 失敗:', err)
   }
 }
 
-// 控制 NSR 顯隱（同時控制 MapLibre 視覺線與 Leaflet 透明互動線）
 const toggleNsrGeoJson = () => {
   if (!realMlMap) return
   const layerId = 'custom-nsr-maplibre-layer'
@@ -2619,9 +2841,9 @@ const toggleNsrGeoJson = () => {
       mapInstance.removeLayer(nsrInteractiveLayer)
     }
   }
+  scheduleRenderedLayersRefresh(150)
 }
 
-// 載入並初始化 nsr.geojson (MapLibre 負責渲染 + Leaflet 負責透明 click 互動)
 const initNsrGeoJsonLayer = async (map, mlMap) => {
   if (!mlMap) return
   try {
@@ -2711,8 +2933,7 @@ const initNsrGeoJsonLayer = async (map, mlMap) => {
       nsrInteractiveLayer.addTo(map)
       nsrInteractiveLayer.bringToFront()
     }
-
-    console.log('✨ [GeoJson] 成功建立 MapLibre 渲染 + Leaflet 透明點擊互動雙層架構！')
+    scheduleRenderedLayersRefresh(200)
   } catch (err) {
     console.error('❌ [GeoJson] 載入 nsr.geojson 失敗:', err)
   }
@@ -2736,9 +2957,7 @@ onMounted(async () => {
   mapInstance = map
 
   map.on('zoom', () => { currentZoom.value = Number(map.getZoom().toFixed(1)) })
-  map.on('popupopen', (e) => {
-    console.log('💬 [Leaflet Popup] popupopen 觸發:', e.popup?.getLatLng())
-  })
+  ensureViewportRenderedLayersSync(map)
 
   const fontTransform = (url) => {
     let reqUrl = url
@@ -2754,7 +2973,7 @@ onMounted(async () => {
                      .replace(/Arial%20Regular/g, 'Noto%20Sans%20Regular')
                      .replace(/Arial Regular/g, 'Noto Sans Regular')
                      .replace(/Arial%20Bold/g, 'Noto%20Sans%20Bold')
-                     .replace(/Arial Bold/g, 'Noto%20Sans%20Bold')
+                     .replace(/Arial Bold/g, 'Noto Sans Bold')
                      .replace(/Arial/g, 'Noto%20Sans%20Regular')
     }
     return { url: reqUrl }
@@ -2766,7 +2985,6 @@ onMounted(async () => {
 
   const basePath = import.meta.env.BASE_URL || '/'
 
-  // 1. 載入 LandsD 原始線上 Style
   try {
     const styleUrl = 'https://mapapi.hkmapservice.gov.hk/gs/api/v1.0.0/vt/basemap/WGS84/resources/styles/root.json'
     const res = await fetch(styleUrl)
@@ -2788,7 +3006,6 @@ onMounted(async () => {
     console.error('❌ [Map Style] LandsD 載入失敗:', err)
   }
 
-  // 2. 載入 public/config/maplibre-root.json 作為 HKeM 樣式
   try {
     const hkemJsonUrl = `${window.location.origin}${basePath}config/maplibre-root.json`
     const resHkem = await fetch(hkemJsonUrl)
@@ -2812,7 +3029,6 @@ onMounted(async () => {
     console.error('❌ [Map Style] 載入 public/config/maplibre-root.json 失敗:', err)
   }
 
-  // 3. 建立 Debug Style (指向本地 tiles pbf)
   try {
     if (mapStyleHkem) {
       mapStyleDebug = JSON.parse(JSON.stringify(mapStyleHkem))
@@ -2830,7 +3046,6 @@ onMounted(async () => {
     console.error('❌ [Map Style] Debug 樣式建立失敗:', err)
   }
 
-  // 4. 獨立載入並合併 Label Style 給三種版本
   try {
     const styLabelUrl = 'https://mapapi.hkmapservice.gov.hk/gs/api/v1.0.0/vt/label/hk/tc/WGS84/resources/styles/root.json'
     const [resL1, resL2, resL3] = await Promise.all([fetch(styLabelUrl), fetch(styLabelUrl), fetch(styLabelUrl)])
@@ -2867,7 +3082,6 @@ onMounted(async () => {
     console.error('❌ [Label Style] 載入失敗:', err)
   }
 
-  // 5. 建立圖層實例
   if (mapStyleLandsD) {
     glLayerLandsD = L.maplibreGL({ style: mapStyleLandsD, maxZoom: 20, transformRequest: fontTransform, fadeDuration: 0, mapOptions: { maxTileCacheSize: 100 } })
   }
@@ -2878,7 +3092,6 @@ onMounted(async () => {
     glLayerDebug = L.maplibreGL({ style: mapStyleDebug, maxZoom: 20, transformRequest: fontTransform, fadeDuration: 0, mapOptions: { maxTileCacheSize: 100 } })
   }
 
-  // 預設載入 LandsD
   if (glLayerLandsD) {
     glLayerLandsD.addTo(map)
     currentActiveLayer = glLayerLandsD
@@ -2887,7 +3100,9 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (renderedRefreshTimer) clearTimeout(renderedRefreshTimer)
   removeMaplibreCard()
+  clearAllHighlights(realMlMap)
   window.removeEventListener('deviceorientation', handleDeviceOrientation)
 })
 </script>
@@ -2914,7 +3129,7 @@ onUnmounted(() => {
   border-radius: 8px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
   max-height: 88vh;
-  width: 360px;
+  width: 390px;
   display: flex;
   flex-direction: column;
   z-index: 1000;
@@ -3072,6 +3287,48 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
+.disabled-layers-section {
+  border: 1px solid #ffccc7;
+  border-radius: 6px;
+  background: #fff2f0;
+  overflow: hidden;
+  flex-shrink: 0;
+  margin-bottom: 8px;
+  max-height: 165px;
+  display: flex;
+  flex-direction: column;
+}
+
+.disabled-group-header {
+  background: #ffebe8;
+  color: #a8071a;
+}
+
+.disabled-layers-section .zoom-content {
+  overflow-y: auto;
+  background: #fff;
+}
+
+.disabled-layer-name {
+  color: #8c8c8c;
+}
+
+.restore-btn {
+  background: #e6f7ff;
+  border: 1px solid #91d5ff;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  color: #0958d9;
+  white-space: nowrap;
+}
+
+.restore-btn:hover {
+  background: #bae7ff;
+}
+
 .layer-groups-container {
   overflow-y: auto;
   flex: 1;
@@ -3079,6 +3336,13 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.empty-layer-hint {
+  font-size: 11px;
+  color: #747d8c;
+  padding: 10px 6px;
+  text-align: center;
 }
 
 .zoom-group-box {
@@ -3163,13 +3427,36 @@ onUnmounted(() => {
 }
 
 .width-control input[type="range"] {
-  width: 60px;
+  width: 52px;
 }
 
 .width-val {
   font-size: 10px;
   color: #57606f;
-  width: 28px;
+  width: 26px;
   text-align: right;
+}
+
+.highlight-btn {
+  background: #fff0f6;
+  border: 1px solid #ff85c0;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  color: #c41d7f;
+  white-space: nowrap;
+}
+
+.highlight-btn:hover {
+  background: #ffd6e7;
+}
+
+.highlight-btn.active {
+  background: #ff007f;
+  border-color: #ff007f;
+  color: #ffffff;
+  font-weight: 700;
 }
 </style>
