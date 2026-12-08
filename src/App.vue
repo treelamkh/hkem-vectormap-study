@@ -2970,11 +2970,11 @@ onMounted(async () => {
                      .replace(/CyansHeiHK Bold/g, 'Noto Sans Bold')
                      .replace(/CyansHeiHK%20Regular/g, 'Noto%20Sans%20Regular')
                      .replace(/CyansHeiHK Regular/g, 'Noto Sans Regular')
-                     .replace(/Arial%20Regular/g, 'Noto%20Sans%20Regular')
-                     .replace(/Arial Regular/g, 'Noto Sans Regular')
-                     .replace(/Arial%20Bold/g, 'Noto%20Sans%20Bold')
-                     .replace(/Arial Bold/g, 'Noto Sans Bold')
-                     .replace(/Arial/g, 'Noto%20Sans%20Regular')
+                    //  .replace(/Arial%20Regular/g, 'Noto%20Sans%20Regular')
+                    //  .replace(/Arial Regular/g, 'Noto Sans Regular')
+                    //  .replace(/Arial%20Bold/g, 'Noto%20Sans%20Bold')
+                    //  .replace(/Arial Bold/g, 'Noto Sans Bold')
+                    //  .replace(/Arial/g, 'Noto%20Sans%20Regular')
     }
     return { url: reqUrl }
   }
